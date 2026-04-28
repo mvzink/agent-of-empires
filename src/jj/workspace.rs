@@ -25,12 +25,51 @@ impl JjWorkspace {
     pub fn is_jj_repo(path: &Path) -> bool {
         path.join(".jj").is_dir()
     }
+
+    /// Add a new workspace at `path`, attached to this repo. The new
+    /// workspace gets its own working-copy commit (`@`); no bookmark is
+    /// created.
+    pub fn create_workspace(&self, path: &Path) -> Result<()> {
+        if path.exists() {
+            return Err(JjError::WorkspaceAlreadyExists(path.to_path_buf()));
+        }
+
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid path"))?;
+
+        let output = std::process::Command::new("jj")
+            .args(["workspace", "add", path_str])
+            .current_dir(&self.repo_path)
+            .output()?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(JjError::CommandFailed(stderr));
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// Initialize an isolated jj repo in a fresh tempdir. Returns `None` when
+    /// `jj` is unavailable so tests can skip cleanly on minimal CI images.
+    fn setup_test_jj_repo() -> Option<TempDir> {
+        let dir = TempDir::new().ok()?;
+        let status = std::process::Command::new("jj")
+            .args(["git", "init", dir.path().to_str()?])
+            .output()
+            .ok()?;
+        if !status.status.success() {
+            return None;
+        }
+        Some(dir)
+    }
 
     #[test]
     fn is_jj_repo_false_for_empty_dir() {
@@ -66,5 +105,37 @@ mod tests {
         std::fs::create_dir(dir.path().join(".jj")).unwrap();
         let workspace = JjWorkspace::new(dir.path().to_path_buf()).unwrap();
         assert_eq!(workspace.repo_path, dir.path());
+    }
+
+    #[test]
+    fn create_workspace_makes_new_workspace_at_path() {
+        let Some(dir) = setup_test_jj_repo() else {
+            return;
+        };
+        let ws = JjWorkspace::new(dir.path().to_path_buf()).unwrap();
+
+        let target_parent = TempDir::new().unwrap();
+        let target = target_parent.path().join("ws");
+
+        ws.create_workspace(&target).unwrap();
+
+        assert!(target.exists(), "workspace directory should be created");
+        assert!(
+            target.join(".jj").exists(),
+            "workspace should have its own .jj marker"
+        );
+    }
+
+    #[test]
+    fn create_workspace_errors_when_path_already_exists() {
+        let Some(dir) = setup_test_jj_repo() else {
+            return;
+        };
+        let ws = JjWorkspace::new(dir.path().to_path_buf()).unwrap();
+
+        let occupied = TempDir::new().unwrap();
+        let result = ws.create_workspace(occupied.path());
+
+        assert!(matches!(result, Err(JjError::WorkspaceAlreadyExists(_))));
     }
 }
