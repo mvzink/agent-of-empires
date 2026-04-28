@@ -57,6 +57,21 @@ pub struct WorktreeInfo {
     pub created_at: DateTime<Utc>,
 }
 
+/// Per-instance jj workspace metadata. jj's "workspace" is the equivalent of
+/// a git worktree: an additional working copy attached to the main repo with
+/// its own `@`. Unlike `WorktreeInfo` we don't track a branch — the
+/// workspace's `@` carries its identity, and the user-supplied revset that
+/// seeded it (if any) is preserved in `revision` for display only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JjWorkspaceInfo {
+    pub workspace_path: String,
+    pub main_repo_path: String,
+    pub managed_by_aoe: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceRepo {
     pub name: String,
@@ -170,6 +185,10 @@ pub struct Instance {
     // Multi-repo workspace integration
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_info: Option<WorkspaceInfo>,
+
+    // jj workspace integration (alternative to git worktree)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jj_workspace_info: Option<JjWorkspaceInfo>,
 
     // Docker sandbox integration
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -378,6 +397,7 @@ impl Instance {
             idle_entered_at: None,
             worktree_info: None,
             workspace_info: None,
+            jj_workspace_info: None,
             sandbox_info: None,
             terminal_info: None,
             agent_session_id: None,
@@ -2066,6 +2086,61 @@ mod tests {
         assert_eq!(info.branch, deserialized.branch);
         assert_eq!(info.main_repo_path, deserialized.main_repo_path);
         assert_eq!(info.managed_by_aoe, deserialized.managed_by_aoe);
+    }
+
+    // Tests for JjWorkspaceInfo
+    #[test]
+    fn test_jj_workspace_info_serialization() {
+        let info = JjWorkspaceInfo {
+            workspace_path: "/tmp/foo-jj-workspaces/main".to_string(),
+            main_repo_path: "/home/user/foo".to_string(),
+            managed_by_aoe: true,
+            revision: Some("main".to_string()),
+            created_at: Utc::now(),
+        };
+
+        let json = serde_json::to_string(&info).unwrap();
+        let deserialized: JjWorkspaceInfo = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(info.workspace_path, deserialized.workspace_path);
+        assert_eq!(info.main_repo_path, deserialized.main_repo_path);
+        assert_eq!(info.managed_by_aoe, deserialized.managed_by_aoe);
+        assert_eq!(info.revision, deserialized.revision);
+    }
+
+    #[test]
+    fn test_jj_workspace_info_revision_optional() {
+        let info = JjWorkspaceInfo {
+            workspace_path: "/x".to_string(),
+            main_repo_path: "/y".to_string(),
+            managed_by_aoe: true,
+            revision: None,
+            created_at: Utc::now(),
+        };
+        let json = serde_json::to_string(&info).unwrap();
+        // revision: None should be elided so older clients can ignore it.
+        assert!(
+            !json.contains("\"revision\""),
+            "revision=None should be skipped; got: {json}"
+        );
+    }
+
+    #[test]
+    fn test_instance_jj_workspace_info_roundtrip() {
+        let mut inst = Instance::new("Test", "/home/user/proj");
+        inst.jj_workspace_info = Some(JjWorkspaceInfo {
+            workspace_path: "/tmp/proj-jj/main".to_string(),
+            main_repo_path: "/home/user/proj".to_string(),
+            managed_by_aoe: true,
+            revision: Some("main".to_string()),
+            created_at: Utc::now(),
+        });
+        let json = serde_json::to_string(&inst).unwrap();
+        let back: Instance = serde_json::from_str(&json).unwrap();
+        assert!(back.jj_workspace_info.is_some());
+        let got = back.jj_workspace_info.unwrap();
+        assert_eq!(got.workspace_path, "/tmp/proj-jj/main");
+        assert_eq!(got.revision.as_deref(), Some("main"));
     }
 
     // Tests for SandboxInfo
