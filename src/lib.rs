@@ -6,6 +6,7 @@ pub mod cli;
 pub mod containers;
 pub mod git;
 pub mod hooks;
+pub mod jj;
 pub mod migrations;
 pub mod process;
 #[cfg(feature = "serve")]
