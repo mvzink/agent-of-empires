@@ -588,6 +588,12 @@ impl SettingsView {
                     w.workspace_path_template = None;
                 }
             }
+            // Jj Workspace
+            FieldKey::JjWorkspacePathTemplate => {
+                if let Some(ref mut j) = config.jj_workspace {
+                    j.path_template = None;
+                }
+            }
             // Sandbox
             FieldKey::DefaultImage => {
                 if let Some(ref mut s) = config.sandbox {

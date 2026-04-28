@@ -17,6 +17,7 @@ pub enum SettingsCategory {
     Theme,
     Updates,
     Worktree,
+    JjWorkspace,
     Sandbox,
     Tmux,
     Session,
@@ -31,6 +32,7 @@ impl SettingsCategory {
             Self::Theme => "Theme",
             Self::Updates => "Updates",
             Self::Worktree => "Worktree",
+            Self::JjWorkspace => "Jj Workspace",
             Self::Sandbox => "Sandbox",
             Self::Tmux => "Tmux",
             Self::Session => "Session",
@@ -58,6 +60,8 @@ pub enum FieldKey {
     WorktreeAutoCleanup,
     DeleteBranchOnCleanup,
     WorkspacePathTemplate,
+    // Jj Workspace
+    JjWorkspacePathTemplate,
     // Sandbox
     SandboxEnabledByDefault,
     YoloModeDefault,
@@ -258,6 +262,7 @@ pub fn build_fields_for_category(
         SettingsCategory::Theme => build_theme_fields(scope, global, profile),
         SettingsCategory::Updates => build_updates_fields(scope, global, profile),
         SettingsCategory::Worktree => build_worktree_fields(scope, global, profile),
+        SettingsCategory::JjWorkspace => build_jj_workspace_fields(scope, global, profile),
         SettingsCategory::Sandbox => build_sandbox_fields(scope, global, profile),
         SettingsCategory::Tmux => build_tmux_fields(scope, global, profile),
         SettingsCategory::Session => build_session_fields(scope, global, profile),
@@ -559,6 +564,33 @@ fn build_worktree_fields(
             ),
         },
     ]
+}
+
+fn build_jj_workspace_fields(
+    scope: SettingsScope,
+    global: &Config,
+    profile: &ProfileConfig,
+) -> Vec<SettingField> {
+    let jj = profile.jj_workspace.as_ref();
+
+    let (path_template, has_override) = resolve_value(
+        scope,
+        global.jj_workspace.path_template.clone(),
+        jj.and_then(|j| j.path_template.clone()),
+    );
+
+    vec![SettingField {
+        key: FieldKey::JjWorkspacePathTemplate,
+        label: "Path Template",
+        description: "Template for jj workspace paths ({repo-name}, {branch}, {session-id})",
+        value: FieldValue::Text(path_template),
+        category: SettingsCategory::JjWorkspace,
+        has_override,
+        inherited_display: inherited_if(
+            has_override,
+            FieldValue::Text(global.jj_workspace.path_template.clone()),
+        ),
+    }]
 }
 
 fn build_sandbox_fields(
@@ -1469,6 +1501,10 @@ fn apply_field_to_global(field: &SettingField, config: &mut Config) {
         (FieldKey::WorkspacePathTemplate, FieldValue::Text(v)) => {
             config.worktree.workspace_path_template = v.clone()
         }
+        // Jj Workspace
+        (FieldKey::JjWorkspacePathTemplate, FieldValue::Text(v)) => {
+            config.jj_workspace.path_template = v.clone()
+        }
         // Sandbox
         (FieldKey::SandboxEnabledByDefault, FieldValue::Bool(v)) => {
             config.sandbox.enabled_by_default = *v
@@ -1658,6 +1694,12 @@ fn apply_field_to_profile(field: &SettingField, _global: &Config, config: &mut P
         (FieldKey::WorkspacePathTemplate, FieldValue::Text(v)) => {
             set_profile_override(v.clone(), &mut config.worktree, |s, val| {
                 s.workspace_path_template = val
+            });
+        }
+        // Jj Workspace
+        (FieldKey::JjWorkspacePathTemplate, FieldValue::Text(v)) => {
+            set_profile_override(v.clone(), &mut config.jj_workspace, |s, val| {
+                s.path_template = val
             });
         }
         // Sandbox
@@ -1874,6 +1916,63 @@ fn apply_field_to_profile(field: &SettingField, _global: &Config, config: &mut P
 mod tests {
     use super::*;
     use crate::session::{Config, ProfileConfig};
+
+    #[test]
+    fn jj_workspace_category_includes_path_template_field() {
+        let global = Config::default();
+        let profile = ProfileConfig::default();
+        let fields = build_fields_for_category(
+            SettingsCategory::JjWorkspace,
+            SettingsScope::Global,
+            &global,
+            &profile,
+        );
+
+        let f = fields
+            .iter()
+            .find(|f| f.key == FieldKey::JjWorkspacePathTemplate)
+            .expect("JjWorkspacePathTemplate field should be present");
+        assert!(matches!(
+            &f.value,
+            FieldValue::Text(s) if s == "../{repo-name}-jj-workspaces/{branch}"
+        ));
+    }
+
+    #[test]
+    fn jj_workspace_profile_override_clears_when_unset() {
+        let global = Config::default();
+        let mut profile = ProfileConfig::default();
+
+        // No profile override → no override flag.
+        let fields = build_fields_for_category(
+            SettingsCategory::JjWorkspace,
+            SettingsScope::Profile,
+            &global,
+            &profile,
+        );
+        let f = fields
+            .iter()
+            .find(|f| f.key == FieldKey::JjWorkspacePathTemplate)
+            .unwrap();
+        assert!(!f.has_override);
+
+        // Set an override → has_override flips.
+        profile.jj_workspace = Some(crate::session::profile_config::JjWorkspaceConfigOverride {
+            path_template: Some("/custom/{branch}".to_string()),
+        });
+        let fields = build_fields_for_category(
+            SettingsCategory::JjWorkspace,
+            SettingsScope::Profile,
+            &global,
+            &profile,
+        );
+        let f = fields
+            .iter()
+            .find(|f| f.key == FieldKey::JjWorkspacePathTemplate)
+            .unwrap();
+        assert!(f.has_override);
+        assert!(matches!(&f.value, FieldValue::Text(s) if s == "/custom/{branch}"));
+    }
 
     #[test]
     fn test_profile_field_has_no_override_after_global_change() {
