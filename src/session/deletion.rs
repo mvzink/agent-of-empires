@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::containers::DockerContainer;
 use crate::git::cleanup::remove_managed_worktree;
 use crate::git::GitWorktree;
+use crate::jj::JjWorkspace;
 use crate::session::repo_config;
 use crate::session::Instance;
 
@@ -65,6 +66,29 @@ pub fn perform_deletion(request: &DeletionRequest) -> DeletionResult {
                     }
                     Err(e) => {
                         errors.push(format!("Worktree: {}", e));
+                    }
+                }
+            }
+        }
+    }
+
+    // jj workspace cleanup. Reuses delete_worktree as the user-facing flag —
+    // semantically the same choice as the git case (keep or remove the
+    // working copy). We don't honor delete_branch for jj since workspaces
+    // don't carry a bookmark of their own.
+    if request.delete_worktree {
+        if let Some(jj_info) = &request.instance.jj_workspace_info {
+            if jj_info.managed_by_aoe {
+                let workspace_path = PathBuf::from(&jj_info.workspace_path);
+                let main_repo = PathBuf::from(&jj_info.main_repo_path);
+                match JjWorkspace::new(main_repo) {
+                    Ok(jj) => {
+                        if let Err(e) = jj.remove_workspace(&workspace_path) {
+                            errors.push(format!("Jj workspace: {}", e));
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(format!("Jj workspace: {}", e));
                     }
                 }
             }
@@ -297,6 +321,113 @@ mod tests {
 
         assert!(result.success);
         assert!(result.error.is_none());
+    }
+
+    fn setup_jj_repo() -> Option<tempfile::TempDir> {
+        let dir = tempfile::TempDir::new().ok()?;
+        let out = std::process::Command::new("jj")
+            .args(["git", "init", dir.path().to_str()?])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(dir)
+    }
+
+    #[test]
+    fn perform_deletion_removes_managed_jj_workspace_and_forgets_it() {
+        let Some(repo_dir) = setup_jj_repo() else {
+            return;
+        };
+        let main_repo = repo_dir.path().to_path_buf();
+        let jj = crate::jj::JjWorkspace::new(main_repo.clone()).unwrap();
+
+        let target_parent = tempfile::TempDir::new().unwrap();
+        let workspace_path = target_parent.path().join("ws-to-delete");
+        jj.create_workspace(&workspace_path, None).unwrap();
+        assert!(workspace_path.exists());
+
+        let mut instance = Instance::new("Test", workspace_path.to_str().unwrap());
+        instance.jj_workspace_info = Some(crate::session::JjWorkspaceInfo {
+            workspace_path: workspace_path.to_string_lossy().to_string(),
+            main_repo_path: main_repo.to_string_lossy().to_string(),
+            managed_by_aoe: true,
+            revision: None,
+            created_at: chrono::Utc::now(),
+        });
+
+        let request = DeletionRequest {
+            session_id: instance.id.clone(),
+            instance,
+            delete_worktree: true,
+            delete_branch: false,
+            delete_sandbox: false,
+            force_delete: false,
+        };
+
+        let result = perform_deletion(&request);
+
+        assert!(
+            result.success,
+            "deletion should succeed: {:?}",
+            result.error
+        );
+        assert!(!workspace_path.exists(), "workspace dir should be removed");
+
+        // jj should no longer track the workspace.
+        let listing = std::process::Command::new("jj")
+            .args(["workspace", "list", "-T", "name ++ \"\\n\""])
+            .current_dir(&main_repo)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&listing.stdout);
+        assert!(
+            !stdout.lines().any(|l| l == "ws-to-delete"),
+            "workspace should be forgotten; got: {stdout}"
+        );
+    }
+
+    #[test]
+    fn perform_deletion_skips_unmanaged_jj_workspace() {
+        let Some(repo_dir) = setup_jj_repo() else {
+            return;
+        };
+        let main_repo = repo_dir.path().to_path_buf();
+        let jj = crate::jj::JjWorkspace::new(main_repo.clone()).unwrap();
+
+        let target_parent = tempfile::TempDir::new().unwrap();
+        let workspace_path = target_parent.path().join("user-owned-ws");
+        jj.create_workspace(&workspace_path, None).unwrap();
+
+        let mut instance = Instance::new("Test", workspace_path.to_str().unwrap());
+        instance.jj_workspace_info = Some(crate::session::JjWorkspaceInfo {
+            workspace_path: workspace_path.to_string_lossy().to_string(),
+            main_repo_path: main_repo.to_string_lossy().to_string(),
+            managed_by_aoe: false, // user owns the workspace
+            revision: None,
+            created_at: chrono::Utc::now(),
+        });
+
+        let request = DeletionRequest {
+            session_id: instance.id.clone(),
+            instance,
+            delete_worktree: true,
+            delete_branch: false,
+            delete_sandbox: false,
+            force_delete: false,
+        };
+
+        let result = perform_deletion(&request);
+
+        assert!(result.success);
+        assert!(
+            workspace_path.exists(),
+            "unmanaged workspace must not be touched"
+        );
+
+        // Test cleanup
+        let _ = jj.remove_workspace(&workspace_path);
     }
 
     #[test]
