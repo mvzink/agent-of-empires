@@ -50,6 +50,28 @@ impl JjWorkspace {
 
         Ok(())
     }
+
+    /// Forget the workspace at `path` and delete its directory. Running
+    /// `jj workspace forget` from inside the workspace forgets that workspace
+    /// by default, so we don't need to discover its name out-of-band.
+    pub fn remove_workspace(&self, path: &Path) -> Result<()> {
+        if !path.exists() {
+            return Err(JjError::WorkspaceNotFound(path.to_path_buf()));
+        }
+
+        let output = std::process::Command::new("jj")
+            .args(["workspace", "forget"])
+            .current_dir(path)
+            .output()?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(JjError::CommandFailed(stderr));
+        }
+
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -137,5 +159,44 @@ mod tests {
         let result = ws.create_workspace(occupied.path());
 
         assert!(matches!(result, Err(JjError::WorkspaceAlreadyExists(_))));
+    }
+
+    #[test]
+    fn remove_workspace_deletes_directory_and_forgets_in_main_repo() {
+        let Some(dir) = setup_test_jj_repo() else {
+            return;
+        };
+        let ws = JjWorkspace::new(dir.path().to_path_buf()).unwrap();
+        let target_parent = TempDir::new().unwrap();
+        let target = target_parent.path().join("victim");
+        ws.create_workspace(&target).unwrap();
+        assert!(target.exists());
+
+        ws.remove_workspace(&target).unwrap();
+
+        assert!(!target.exists(), "workspace dir should be removed");
+
+        // jj should no longer list the forgotten workspace.
+        let listing = std::process::Command::new("jj")
+            .args(["workspace", "list", "-T", "name ++ \"\\n\""])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&listing.stdout);
+        assert!(
+            !stdout.lines().any(|l| l == "victim"),
+            "workspace 'victim' should be forgotten; got: {stdout}"
+        );
+    }
+
+    #[test]
+    fn remove_workspace_errors_when_path_missing() {
+        let Some(dir) = setup_test_jj_repo() else {
+            return;
+        };
+        let ws = JjWorkspace::new(dir.path().to_path_buf()).unwrap();
+        let nonexistent = dir.path().join("does-not-exist");
+        let result = ws.remove_workspace(&nonexistent);
+        assert!(matches!(result, Err(JjError::WorkspaceNotFound(_))));
     }
 }
