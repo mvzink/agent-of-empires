@@ -30,6 +30,9 @@ pub struct ProfileConfig {
     pub worktree: Option<WorktreeConfigOverride>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jj_workspace: Option<JjWorkspaceConfigOverride>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxConfigOverride>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +98,12 @@ pub struct WorktreeConfigOverride {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_path_template: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JjWorkspaceConfigOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_template: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -354,6 +363,16 @@ pub fn apply_worktree_overrides(
     }
 }
 
+/// Apply jj workspace config overrides to a target config.
+pub fn apply_jj_workspace_overrides(
+    target: &mut super::config::JjWorkspaceConfig,
+    source: &JjWorkspaceConfigOverride,
+) {
+    if let Some(ref path_template) = source.path_template {
+        target.path_template = path_template.clone();
+    }
+}
+
 /// Apply hooks config overrides to a target config.
 pub fn apply_hooks_overrides(
     target: &mut crate::session::repo_config::HooksConfig,
@@ -448,6 +467,10 @@ pub fn merge_configs(mut global: Config, profile: &ProfileConfig) -> Config {
 
     if let Some(ref worktree_override) = profile.worktree {
         apply_worktree_overrides(&mut global.worktree, worktree_override);
+    }
+
+    if let Some(ref jj_override) = profile.jj_workspace {
+        apply_jj_workspace_overrides(&mut global.jj_workspace, jj_override);
     }
 
     if let Some(ref sandbox_override) = profile.sandbox {

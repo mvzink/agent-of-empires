@@ -3,12 +3,13 @@
 //! This module provides shared logic for building new session instances,
 //! used by both synchronous (TUI operations) and asynchronous (background poller) code paths.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use chrono::Utc;
 
 use crate::containers::{self, ContainerRuntimeInterface};
+use crate::git::template::{resolve_template, TemplateVars};
 use crate::git::GitWorktree;
 use crate::jj::JjWorkspace;
 
@@ -62,6 +63,34 @@ pub struct CreatedWorktree {
 pub struct CreatedJjWorkspace {
     pub path: PathBuf,
     pub main_repo_path: PathBuf,
+}
+
+/// Compute the on-disk path for a new jj workspace by expanding a template.
+/// `main_repo` is the canonical path to the jj repo root; the template's
+/// `{repo-name}` resolves to its file name and relative templates resolve
+/// against the repo's parent directory (matching the worktree convention).
+pub fn compute_jj_workspace_path(
+    main_repo: &Path,
+    template: &str,
+    revset: &str,
+    session_id: &str,
+) -> Result<PathBuf> {
+    let repo_name = main_repo
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "repo".to_string());
+    let base_path = main_repo
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| main_repo.to_path_buf());
+
+    let vars = TemplateVars {
+        repo_name,
+        branch: revset.to_string(),
+        session_id: session_id.to_string(),
+        base_path,
+    };
+    Ok(resolve_template(template, &vars)?)
 }
 
 /// Result of creating a multi-repo workspace.
@@ -249,24 +278,19 @@ pub fn build_instance(
                 .canonicalize()
                 .unwrap_or_else(|_| primary_path_buf.clone());
 
-            let parent = main_repo.parent().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Cannot derive a workspace path: {} has no parent directory",
-                    main_repo.display()
-                )
-            })?;
-            let repo_name = main_repo
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "repo".to_string());
-            let sanitized = crate::git::template::sanitize_branch_name(branch);
-            let target = parent
-                .join(format!("{repo_name}-jj-workspaces"))
-                .join(sanitized);
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let target = compute_jj_workspace_path(
+                &main_repo,
+                &config.jj_workspace.path_template,
+                branch,
+                &session_id[..8],
+            )?;
             if target.exists() {
                 bail!("jj workspace already exists at {}", target.display());
             }
-            std::fs::create_dir_all(target.parent().unwrap())?;
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
 
             let jj = JjWorkspace::new(main_repo.clone())?;
             jj.create_workspace(&target, Some(branch))?;
@@ -585,6 +609,38 @@ mod tests {
             command_override: String::new(),
             extra_repo_paths: Vec::new(),
         }
+    }
+
+    #[test]
+    fn jj_workspace_target_path_uses_default_template() {
+        let main = std::path::Path::new("/home/me/myrepo");
+        let path =
+            compute_jj_workspace_path(main, "../{repo-name}-jj-workspaces/{branch}", "main", "abc")
+                .unwrap();
+        // Default scheme: sibling directory under repo's parent.
+        assert!(path.ends_with("myrepo-jj-workspaces/main"), "got {path:?}");
+    }
+
+    #[test]
+    fn jj_workspace_target_path_substitutes_session_id_and_branch() {
+        let main = std::path::Path::new("/r/foo");
+        let path = compute_jj_workspace_path(
+            main,
+            "../foo-ws/{branch}-{session-id}",
+            "feature/x",
+            "deadbeef",
+        )
+        .unwrap();
+        // Branch sanitized: '/' becomes '-'.
+        assert!(path.ends_with("foo-ws/feature-x-deadbeef"), "got {path:?}");
+    }
+
+    #[test]
+    fn jj_workspace_target_path_supports_absolute_template() {
+        let main = std::path::Path::new("/r/foo");
+        let path =
+            compute_jj_workspace_path(main, "/srv/jj/{repo-name}/{branch}", "main", "id").unwrap();
+        assert_eq!(path, std::path::PathBuf::from("/srv/jj/foo/main"));
     }
 
     #[test]

@@ -26,6 +26,9 @@ pub struct Config {
     pub worktree: WorktreeConfig,
 
     #[serde(default)]
+    pub jj_workspace: JjWorkspaceConfig,
+
+    #[serde(default)]
     pub sandbox: SandboxConfig,
 
     #[serde(default)]
@@ -459,6 +462,28 @@ fn default_bare_repo_template() -> String {
 
 fn default_workspace_template() -> String {
     "../{branch}-workspace-{session-id}".to_string()
+}
+
+fn default_jj_workspace_template() -> String {
+    "../{repo-name}-jj-workspaces/{branch}".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JjWorkspaceConfig {
+    /// Path template for jj workspaces. The `{branch}` placeholder receives
+    /// the user-supplied revset (sanitized for filesystem safety); jj
+    /// workspaces don't carry bookmarks, but the template variable name is
+    /// shared with git for consistency.
+    #[serde(default = "default_jj_workspace_template")]
+    pub path_template: String,
+}
+
+impl Default for JjWorkspaceConfig {
+    fn default() -> Self {
+        Self {
+            path_template: default_jj_workspace_template(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -961,6 +986,30 @@ mod tests {
         assert_eq!(wt.path_template, "../{repo-name}-worktrees/{branch}");
         assert!(wt.auto_cleanup);
         assert!(wt.show_branch_in_tui);
+    }
+
+    #[test]
+    fn test_jj_workspace_config_default() {
+        let cfg = JjWorkspaceConfig::default();
+        assert_eq!(cfg.path_template, "../{repo-name}-jj-workspaces/{branch}");
+    }
+
+    #[test]
+    fn test_jj_workspace_config_deserialize() {
+        let toml_src = r#"
+            path_template = "/custom-jj/{branch}"
+        "#;
+        let cfg: JjWorkspaceConfig = toml::from_str(toml_src).unwrap();
+        assert_eq!(cfg.path_template, "/custom-jj/{branch}");
+    }
+
+    #[test]
+    fn test_config_default_includes_jj_workspace() {
+        let cfg = Config::default();
+        assert_eq!(
+            cfg.jj_workspace.path_template,
+            "../{repo-name}-jj-workspaces/{branch}"
+        );
     }
 
     #[test]
