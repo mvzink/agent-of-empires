@@ -10,9 +10,11 @@ use chrono::Utc;
 
 use crate::containers::{self, ContainerRuntimeInterface};
 use crate::git::GitWorktree;
+use crate::jj::JjWorkspace;
 
 use super::{
-    civilizations, Config, Instance, SandboxInfo, WorkspaceInfo, WorkspaceRepo, WorktreeInfo,
+    civilizations, Config, Instance, JjWorkspaceInfo, SandboxInfo, WorkspaceInfo, WorkspaceRepo,
+    WorktreeInfo,
 };
 
 /// Parameters for creating a new session instance.
@@ -46,10 +48,18 @@ pub struct BuildResult {
     pub created_worktree: Option<CreatedWorktree>,
     /// Workspace worktrees created during build (for cleanup)
     pub created_workspace_worktrees: Vec<CreatedWorktree>,
+    /// jj workspace created by aoe, captured for rollback on later failure
+    pub created_jj_workspace: Option<CreatedJjWorkspace>,
 }
 
 /// Info about a worktree created during instance building.
 pub struct CreatedWorktree {
+    pub path: PathBuf,
+    pub main_repo_path: PathBuf,
+}
+
+/// Info about a jj workspace created during instance building.
+pub struct CreatedJjWorkspace {
     pub path: PathBuf,
     pub main_repo_path: PathBuf,
 }
@@ -224,9 +234,56 @@ pub fn build_instance(
     let mut created_worktree = None;
     let mut workspace_info = None;
     let mut created_workspace_worktrees: Vec<CreatedWorktree> = Vec::new();
+    let mut jj_workspace_info: Option<JjWorkspaceInfo> = None;
+    let mut created_jj_workspace: Option<CreatedJjWorkspace> = None;
 
     if let Some(branch) = &params.worktree_branch {
-        if !params.extra_repo_paths.is_empty() {
+        let primary_path_buf = PathBuf::from(&params.path);
+        let is_jj = JjWorkspace::is_jj_repo(&primary_path_buf);
+
+        if is_jj && params.extra_repo_paths.is_empty() {
+            // jj branch: the dialog's "Worktree" field is interpreted as a
+            // revset and passed straight to `jj workspace add -r`. No
+            // bookmark is created — workspace identity comes from `@`.
+            let main_repo = primary_path_buf
+                .canonicalize()
+                .unwrap_or_else(|_| primary_path_buf.clone());
+
+            let parent = main_repo.parent().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Cannot derive a workspace path: {} has no parent directory",
+                    main_repo.display()
+                )
+            })?;
+            let repo_name = main_repo
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "repo".to_string());
+            let sanitized = crate::git::template::sanitize_branch_name(branch);
+            let target = parent
+                .join(format!("{repo_name}-jj-workspaces"))
+                .join(sanitized);
+            if target.exists() {
+                bail!("jj workspace already exists at {}", target.display());
+            }
+            std::fs::create_dir_all(target.parent().unwrap())?;
+
+            let jj = JjWorkspace::new(main_repo.clone())?;
+            jj.create_workspace(&target, Some(branch))?;
+
+            final_path = target.to_string_lossy().to_string();
+            created_jj_workspace = Some(CreatedJjWorkspace {
+                path: target.clone(),
+                main_repo_path: main_repo.clone(),
+            });
+            jj_workspace_info = Some(JjWorkspaceInfo {
+                workspace_path: target.to_string_lossy().to_string(),
+                main_repo_path: main_repo.to_string_lossy().to_string(),
+                managed_by_aoe: true,
+                revision: Some(branch.clone()),
+                created_at: Utc::now(),
+            });
+        } else if !params.extra_repo_paths.is_empty() {
             let primary_path = PathBuf::from(&params.path)
                 .canonicalize()
                 .unwrap_or_else(|_| PathBuf::from(&params.path));
@@ -349,6 +406,7 @@ pub fn build_instance(
         .unwrap_or_default();
     instance.worktree_info = worktree_info;
     instance.workspace_info = workspace_info;
+    instance.jj_workspace_info = jj_workspace_info;
     instance.yolo_mode = params.yolo_mode;
 
     // Apply command overrides and custom agent commands from resolved config.
@@ -388,6 +446,7 @@ pub fn build_instance(
         instance,
         created_worktree,
         created_workspace_worktrees,
+        created_jj_workspace,
     })
 }
 
@@ -401,11 +460,20 @@ pub fn cleanup_instance(
     instance: &Instance,
     created_worktree: Option<&CreatedWorktree>,
     created_workspace_worktrees: &[CreatedWorktree],
+    created_jj_workspace: Option<&CreatedJjWorkspace>,
 ) {
     if let Some(wt) = created_worktree {
         if let Ok(git_wt) = GitWorktree::new(wt.main_repo_path.clone()) {
             if let Err(e) = git_wt.remove_worktree(&wt.path, false) {
                 tracing::warn!("Failed to clean up worktree: {}", e);
+            }
+        }
+    }
+
+    if let Some(ws) = created_jj_workspace {
+        if let Ok(jj) = JjWorkspace::new(ws.main_repo_path.clone()) {
+            if let Err(e) = jj.remove_workspace(&ws.path) {
+                tracing::warn!("Failed to clean up jj workspace: {}", e);
             }
         }
     }
@@ -485,5 +553,79 @@ mod tests {
     fn test_provided_title_without_worktree_keeps_title() {
         let title = resolve_title("Custom Name", &None, &[]);
         assert_eq!(title, "Custom Name");
+    }
+
+    /// Initialize an isolated jj repo for builder tests. Returns None when
+    /// `jj` is missing so we skip cleanly instead of failing.
+    fn setup_jj_repo() -> Option<tempfile::TempDir> {
+        let dir = tempfile::TempDir::new().ok()?;
+        let out = std::process::Command::new("jj")
+            .args(["git", "init", dir.path().to_str()?])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(dir)
+    }
+
+    fn minimal_params(path: String, worktree_branch: Option<String>) -> InstanceParams {
+        InstanceParams {
+            title: String::new(),
+            path,
+            group: String::new(),
+            tool: "claude".to_string(),
+            worktree_branch,
+            create_new_branch: true,
+            sandbox: false,
+            sandbox_image: String::new(),
+            yolo_mode: false,
+            extra_env: Vec::new(),
+            extra_args: String::new(),
+            command_override: String::new(),
+            extra_repo_paths: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn build_instance_with_jj_repo_creates_workspace_and_populates_info() {
+        let Some(dir) = setup_jj_repo() else {
+            return;
+        };
+        let repo_path = dir.path().to_string_lossy().to_string();
+        let params = minimal_params(repo_path.clone(), Some("@".to_string()));
+
+        let result = build_instance(params, &[], "default").unwrap();
+
+        let info = result
+            .instance
+            .jj_workspace_info
+            .as_ref()
+            .expect("jj_workspace_info should be populated");
+        assert!(info.managed_by_aoe);
+        assert_eq!(info.revision.as_deref(), Some("@"));
+        assert_eq!(
+            info.main_repo_path,
+            std::path::PathBuf::from(&repo_path)
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+        );
+
+        // The workspace directory should exist with its own .jj marker, and
+        // the instance's project_path should point at it (not the repo root).
+        let ws_path = std::path::PathBuf::from(&info.workspace_path);
+        assert!(ws_path.exists(), "workspace dir should exist: {ws_path:?}");
+        assert!(ws_path.join(".jj").exists());
+        assert_eq!(result.instance.project_path, info.workspace_path);
+
+        // No git worktree should be created when path is a jj repo.
+        assert!(result.instance.worktree_info.is_none());
+        assert!(result.created_worktree.is_none());
+
+        // Cleanup so we don't leave workspaces around.
+        let ws =
+            crate::jj::JjWorkspace::new(std::path::PathBuf::from(&info.main_repo_path)).unwrap();
+        let _ = ws.remove_workspace(&ws_path);
     }
 }

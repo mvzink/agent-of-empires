@@ -879,6 +879,7 @@ impl HomeView {
             if let CreationResult::Success {
                 ref instance,
                 ref created_worktree,
+                ref created_jj_workspace,
                 ..
             } = result
             {
@@ -886,7 +887,13 @@ impl HomeView {
                     path: PathBuf::from(&wt.path),
                     main_repo_path: PathBuf::from(&wt.main_repo_path),
                 });
-                builder::cleanup_instance(instance, worktree.as_ref(), &[]);
+                let jj_ws = created_jj_workspace.as_ref().map(|ws| {
+                    crate::session::builder::CreatedJjWorkspace {
+                        path: PathBuf::from(&ws.path),
+                        main_repo_path: PathBuf::from(&ws.main_repo_path),
+                    }
+                });
+                builder::cleanup_instance(instance, worktree.as_ref(), &[], jj_ws.as_ref());
             }
             self.rebuild_group_trees();
             self.flat_items = self.build_flat_items();
@@ -1011,6 +1018,7 @@ impl HomeView {
         if let Some(crate::tui::creation_poller::CreationResult::Success {
             ref instance,
             ref created_worktree,
+            ref created_jj_workspace,
             ..
         }) = result
         {
@@ -1021,7 +1029,18 @@ impl HomeView {
                         path: std::path::PathBuf::from(&wt.path),
                         main_repo_path: std::path::PathBuf::from(&wt.main_repo_path),
                     });
-            crate::session::builder::cleanup_instance(instance, worktree.as_ref(), &[]);
+            let jj_ws = created_jj_workspace.as_ref().map(|ws| {
+                crate::session::builder::CreatedJjWorkspace {
+                    path: std::path::PathBuf::from(&ws.path),
+                    main_repo_path: std::path::PathBuf::from(&ws.main_repo_path),
+                }
+            });
+            crate::session::builder::cleanup_instance(
+                instance,
+                worktree.as_ref(),
+                &[],
+                jj_ws.as_ref(),
+            );
             tracing::info!("Cleaned up cancelled session on exit");
         }
     }

@@ -26,6 +26,8 @@ pub enum CreationResult {
         instance: Box<Instance>,
         /// Worktree created during build, needed for cleanup if cancelled
         created_worktree: Option<CreatedWorktreeInfo>,
+        /// jj workspace created during build, needed for cleanup if cancelled
+        created_jj_workspace: Option<CreatedJjWorkspaceInfo>,
         /// Whether on_launch hooks were already executed in the background
         on_launch_hooks_ran: bool,
     },
@@ -44,6 +46,21 @@ impl From<&CreatedWorktree> for CreatedWorktreeInfo {
         Self {
             path: wt.path.to_string_lossy().to_string(),
             main_repo_path: wt.main_repo_path.to_string_lossy().to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatedJjWorkspaceInfo {
+    pub path: String,
+    pub main_repo_path: String,
+}
+
+impl From<&crate::session::builder::CreatedJjWorkspace> for CreatedJjWorkspaceInfo {
+    fn from(ws: &crate::session::builder::CreatedJjWorkspace) -> Self {
+        Self {
+            path: ws.path.to_string_lossy().to_string(),
+            main_repo_path: ws.main_repo_path.to_string_lossy().to_string(),
         }
     }
 }
@@ -130,6 +147,7 @@ impl CreationPoller {
         instance.source_profile = profile.clone();
         let created_worktree = build_result.created_worktree;
         let created_workspace_worktrees = build_result.created_workspace_worktrees;
+        let created_jj_workspace = build_result.created_jj_workspace;
 
         let has_on_create = hooks.as_ref().is_some_and(|h| !h.on_create.is_empty());
         let has_on_launch = hooks.as_ref().is_some_and(|h| !h.on_launch.is_empty());
@@ -147,6 +165,7 @@ impl CreationPoller {
                         &instance,
                         created_worktree.as_ref(),
                         &created_workspace_worktrees,
+                        created_jj_workspace.as_ref(),
                     );
                     return CreationResult::Error(format!("{:#}", e));
                 }
@@ -172,6 +191,7 @@ impl CreationPoller {
                     &instance,
                     created_worktree.as_ref(),
                     &created_workspace_worktrees,
+                    created_jj_workspace.as_ref(),
                 );
                 return CreationResult::Error(format!("on_create hook failed: {:#}", e));
             }
@@ -222,17 +242,22 @@ impl CreationPoller {
                     &instance,
                     created_worktree.as_ref(),
                     &created_workspace_worktrees,
+                    created_jj_workspace.as_ref(),
                 );
                 return CreationResult::Error(format!("{:#}", e));
             }
         }
 
         let created_worktree_info = created_worktree.as_ref().map(CreatedWorktreeInfo::from);
+        let created_jj_workspace_info = created_jj_workspace
+            .as_ref()
+            .map(CreatedJjWorkspaceInfo::from);
 
         CreationResult::Success {
             session_id: instance.id.clone(),
             instance: Box::new(instance),
             created_worktree: created_worktree_info,
+            created_jj_workspace: created_jj_workspace_info,
             on_launch_hooks_ran: has_on_launch,
         }
     }
