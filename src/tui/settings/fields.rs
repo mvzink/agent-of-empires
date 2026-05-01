@@ -1934,7 +1934,7 @@ mod tests {
             .expect("JjWorkspacePathTemplate field should be present");
         assert!(matches!(
             &f.value,
-            FieldValue::Text(s) if s == "../{repo-name}-jj-workspaces/{branch}"
+            FieldValue::Text(s) if s == "../{repo-name}-jj-workspaces/{session-id}"
         ));
     }
 

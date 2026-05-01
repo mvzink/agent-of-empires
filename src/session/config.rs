@@ -465,7 +465,7 @@ fn default_workspace_template() -> String {
 }
 
 fn default_jj_workspace_template() -> String {
-    "../{repo-name}-jj-workspaces/{branch}".to_string()
+    "../{repo-name}-jj-workspaces/{session-id}".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -991,7 +991,10 @@ mod tests {
     #[test]
     fn test_jj_workspace_config_default() {
         let cfg = JjWorkspaceConfig::default();
-        assert_eq!(cfg.path_template, "../{repo-name}-jj-workspaces/{branch}");
+        assert_eq!(
+            cfg.path_template,
+            "../{repo-name}-jj-workspaces/{session-id}"
+        );
     }
 
     #[test]
@@ -1008,7 +1011,7 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(
             cfg.jj_workspace.path_template,
-            "../{repo-name}-jj-workspaces/{branch}"
+            "../{repo-name}-jj-workspaces/{session-id}"
         );
     }
 
