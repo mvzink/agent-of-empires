@@ -2584,6 +2584,23 @@ fn test_project_group_name_handles_trailing_slash() {
 }
 
 #[test]
+fn test_project_group_name_uses_main_repo_for_jj_workspace() {
+    use super::project_group_name;
+    use crate::session::JjWorkspaceInfo;
+    use chrono::Utc;
+
+    let mut inst = Instance::new("test", "/home/user/my-project/.jj-workspaces/feature-abc");
+    inst.jj_workspace_info = Some(JjWorkspaceInfo {
+        workspace_path: "/home/user/my-project/.jj-workspaces/feature-abc".to_string(),
+        main_repo_path: "/home/user/my-project".to_string(),
+        managed_by_aoe: true,
+        revision: None,
+        created_at: Utc::now(),
+    });
+    assert_eq!(project_group_name(&inst), "my-project");
+}
+
+#[test]
 #[serial]
 fn test_cursor_follows_session_after_deletion() {
     let mut env = create_test_env_with_sessions(4);

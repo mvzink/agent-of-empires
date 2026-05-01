@@ -35,13 +35,19 @@ use super::settings::SettingsView;
 use super::status_poller::{StatusPoller, StatusUpdate};
 
 /// Extract a project group name from a session instance.
-/// Uses `worktree_info.main_repo_path` for worktree sessions (so all branches of the
-/// same repo group together), otherwise uses `project_path`. Returns the last path segment.
+/// Uses `worktree_info.main_repo_path` or `jj_workspace_info.main_repo_path` for
+/// worktree/jj-workspace sessions (so all siblings of the same repo group together),
+/// otherwise uses `project_path`. Returns the last path segment.
 fn project_group_name(inst: &Instance) -> String {
     let base_path = inst
         .worktree_info
         .as_ref()
         .map(|wt| wt.main_repo_path.as_str())
+        .or_else(|| {
+            inst.jj_workspace_info
+                .as_ref()
+                .map(|jj| jj.main_repo_path.as_str())
+        })
         .unwrap_or(&inst.project_path);
 
     let path = std::path::Path::new(base_path);
