@@ -470,18 +470,27 @@ pub async fn delete_session(
 
 /// Resolve the worktree branch from the request body.
 ///
-/// Empty string means "no caller-supplied branch": auto-generate a
-/// civilization name (used as both branch and session title). Explicit
-/// non-empty values, and `None`, pass through unchanged.
+/// Empty string means "no caller-supplied branch". For git repos we
+/// auto-generate a civilization name (used as both branch and session title);
+/// for jj repos we leave it `None`, since `jj workspace add -r <revset>`
+/// would reject a civilization name and abort partway through, leaving an
+/// orphaned workspace dir on disk. Explicit non-empty values, and `None`,
+/// pass through unchanged.
 fn resolve_worktree_branch(
     requested: Option<String>,
-    _repo_path: &std::path::Path,
+    repo_path: &std::path::Path,
     existing_titles: &[&str],
 ) -> Option<String> {
     match requested {
-        Some(b) if b.is_empty() => Some(
-            crate::session::civilizations::generate_random_title(existing_titles),
-        ),
+        Some(b) if b.is_empty() => {
+            if crate::jj::JjWorkspace::is_jj_repo(repo_path) {
+                None
+            } else {
+                Some(crate::session::civilizations::generate_random_title(
+                    existing_titles,
+                ))
+            }
+        }
         other => other,
     }
 }
@@ -1610,6 +1619,34 @@ mod tests {
             &changed(&["changed.txt"]),
         );
         assert!(ok.is_ok(), "expected Ok, got {:?}", ok);
+    }
+
+    /// Initialize an isolated jj repo. Returns None when `jj` isn't on PATH so
+    /// the test skips on minimal CI images instead of failing.
+    fn setup_jj_repo() -> Option<tempfile::TempDir> {
+        let dir = tempfile::TempDir::new().ok()?;
+        let out = std::process::Command::new("jj")
+            .args(["git", "init", dir.path().to_str()?])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(dir)
+    }
+
+    #[test]
+    fn resolve_worktree_branch_returns_none_for_jj_repo_with_empty_branch() {
+        // jj repos cannot use a generated civilization name as a revset, so
+        // an empty branch from the web wizard must drop the workspace request
+        // entirely rather than crashing `jj workspace add -r Koreans`.
+        let Some(dir) = setup_jj_repo() else { return };
+        let result =
+            resolve_worktree_branch(Some(String::new()), dir.path(), &[]);
+        assert!(
+            result.is_none(),
+            "jj repo with empty branch must not auto-generate a civilization name; got {result:?}"
+        );
     }
 
     #[test]
