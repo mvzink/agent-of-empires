@@ -18,6 +18,9 @@ pub enum GitError {
     #[error("Git error: {0}")]
     Git2Error(#[from] git2::Error),
 
+    #[error("jj error: {0}")]
+    JjError(#[from] crate::jj::error::JjError),
+
     #[error("Git worktree command failed: {0}")]
     WorktreeCommandFailed(String),
 

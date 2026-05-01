@@ -32,7 +32,14 @@ fn run_jj(repo_path: &Path, args: &[&str]) -> Result<String> {
 fn revset_exists(repo_path: &Path, revset: &str) -> bool {
     Command::new("jj")
         .args([
-            "log", "-r", revset, "--no-graph", "-T", "''", "--limit", "1",
+            "log",
+            "-r",
+            revset,
+            "--no-graph",
+            "-T",
+            "''",
+            "--limit",
+            "1",
         ])
         .current_dir(repo_path)
         .output()
@@ -60,9 +67,7 @@ pub fn compute_changed_files(repo_path: &Path, base: &str) -> Result<Vec<DiffFil
     )?;
     let git_diff = run_jj(
         repo_path,
-        &[
-            "diff", "--git", "--no-pager", "--from", &from, "--to", "@",
-        ],
+        &["diff", "--git", "--no-pager", "--from", &from, "--to", "@"],
     )?;
     let stats = parse_git_diff_stats(&git_diff);
 
@@ -177,7 +182,10 @@ pub fn compute_file_diff(
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-utf8 path"))?;
 
     let old_bytes = jj_file_show(repo_path, &from, path_str);
-    let old_is_binary = old_bytes.as_ref().map(|b| is_binary_bytes(b)).unwrap_or(false);
+    let old_is_binary = old_bytes
+        .as_ref()
+        .map(|b| is_binary_bytes(b))
+        .unwrap_or(false);
 
     let full_path = repo_path.join(file_path);
     let new_bytes = if full_path.exists() {
@@ -185,7 +193,10 @@ pub fn compute_file_diff(
     } else {
         None
     };
-    let new_is_binary = new_bytes.as_ref().map(|b| is_binary_bytes(b)).unwrap_or(false);
+    let new_is_binary = new_bytes
+        .as_ref()
+        .map(|b| is_binary_bytes(b))
+        .unwrap_or(false);
 
     let is_binary = old_is_binary || new_is_binary;
 
@@ -590,7 +601,10 @@ mod tests {
 
         let branches = with_isolated_env(home.path(), || list_branches(repo.path())).unwrap();
         assert!(branches.contains(&"main".to_string()), "got {branches:?}");
-        assert!(branches.contains(&"feature".to_string()), "got {branches:?}");
+        assert!(
+            branches.contains(&"feature".to_string()),
+            "got {branches:?}"
+        );
         // main should sort first.
         assert_eq!(branches.first().map(String::as_str), Some("main"));
     }
@@ -606,8 +620,7 @@ mod tests {
             home.path(),
             &["bookmark", "create", "main", "-r", "@"],
         );
-        let name =
-            with_isolated_env(home.path(), || get_default_branch(repo.path())).unwrap();
+        let name = with_isolated_env(home.path(), || get_default_branch(repo.path())).unwrap();
         assert_eq!(name, "main");
     }
 
@@ -617,8 +630,7 @@ mod tests {
             return;
         };
         jj(repo.path(), home.path(), &["describe", "-m", "base"]);
-        let warn =
-            with_isolated_env(home.path(), || check_merge_base_status(repo.path(), "nope"));
+        let warn = with_isolated_env(home.path(), || check_merge_base_status(repo.path(), "nope"));
         assert!(warn.is_some(), "expected warning for missing bookmark");
         assert!(warn.unwrap().contains("not found"));
     }
@@ -634,8 +646,7 @@ mod tests {
             home.path(),
             &["bookmark", "create", "main", "-r", "@"],
         );
-        let warn =
-            with_isolated_env(home.path(), || check_merge_base_status(repo.path(), "main"));
+        let warn = with_isolated_env(home.path(), || check_merge_base_status(repo.path(), "main"));
         assert!(warn.is_none(), "expected no warning, got {warn:?}");
     }
 
@@ -645,7 +656,10 @@ mod tests {
             parse_summary_line("M path with spaces.txt"),
             Some(('M', "path with spaces.txt"))
         );
-        assert_eq!(parse_summary_line("A simple.txt"), Some(('A', "simple.txt")));
+        assert_eq!(
+            parse_summary_line("A simple.txt"),
+            Some(('A', "simple.txt"))
+        );
     }
 
     #[test]

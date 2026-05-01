@@ -104,10 +104,23 @@ pub struct FileDiff {
     pub is_binary: bool,
 }
 
+/// True when this path should be diffed via the jj backend (only `.jj/` and
+/// no usable `.git/`). Colocated repos still use the git backend so we keep
+/// libgit2's faster diff machinery when possible.
+fn use_jj_backend(repo_path: &Path) -> bool {
+    crate::jj::JjWorkspace::is_jj_repo(repo_path) && !repo_path.join(".git").exists()
+}
+
 /// Compute the list of changed files between a base branch and the working directory.
 /// Uses the merge-base of HEAD and the base branch, so only changes introduced
 /// on the current branch are shown (matching GitHub PR diff behavior).
 pub fn compute_changed_files(repo_path: &Path, base_branch: &str) -> Result<Vec<DiffFile>> {
+    if use_jj_backend(repo_path) {
+        return Ok(crate::jj::diff::compute_changed_files(
+            repo_path,
+            base_branch,
+        )?);
+    }
     let repo = super::open_repo_at(repo_path)?;
 
     let base_tree = get_merge_base_tree(&repo, base_branch)?;
@@ -264,6 +277,9 @@ fn get_merge_base_tree<'a>(repo: &'a git2::Repository, reference: &str) -> Resul
 /// comparing against the branch tip directly (which includes unrelated
 /// changes from the base branch).
 pub fn check_merge_base_status(repo_path: &Path, base_branch: &str) -> Option<String> {
+    if use_jj_backend(repo_path) {
+        return crate::jj::diff::check_merge_base_status(repo_path, base_branch);
+    }
     let repo = match super::open_repo_at(repo_path) {
         Ok(r) => r,
         Err(_) => return Some("Could not open repository.".to_string()),
@@ -324,6 +340,14 @@ pub fn compute_file_diff(
     base_branch: &str,
     context_lines: usize,
 ) -> Result<FileDiff> {
+    if use_jj_backend(repo_path) {
+        return Ok(crate::jj::diff::compute_file_diff(
+            repo_path,
+            file_path,
+            base_branch,
+            context_lines,
+        )?);
+    }
     let repo = super::open_repo_at(repo_path)?;
     let workdir = repo.workdir().ok_or(GitError::NotAGitRepo)?;
 
@@ -486,6 +510,10 @@ fn is_binary_bytes(content: &[u8]) -> bool {
 
 /// Get the content of a file from the working directory
 pub fn get_working_file_content(repo_path: &Path, file_path: &Path) -> Result<String> {
+    if use_jj_backend(repo_path) {
+        let full_path = repo_path.join(file_path);
+        return std::fs::read_to_string(&full_path).map_err(GitError::IoError);
+    }
     let repo = super::open_repo_at(repo_path)?;
     let workdir = repo.workdir().ok_or(GitError::NotAGitRepo)?;
     let full_path = workdir.join(file_path);
@@ -495,6 +523,13 @@ pub fn get_working_file_content(repo_path: &Path, file_path: &Path) -> Result<St
 
 /// Save content to a file in the working directory
 pub fn save_working_file_content(repo_path: &Path, file_path: &Path, content: &str) -> Result<()> {
+    if use_jj_backend(repo_path) {
+        let full_path = repo_path.join(file_path);
+        if let Some(parent) = full_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        return std::fs::write(&full_path, content).map_err(GitError::IoError);
+    }
     let repo = super::open_repo_at(repo_path)?;
     let workdir = repo.workdir().ok_or(GitError::NotAGitRepo)?;
     let full_path = workdir.join(file_path);
@@ -509,6 +544,9 @@ pub fn save_working_file_content(repo_path: &Path, file_path: &Path, content: &s
 
 /// List available branches in the repository
 pub fn list_branches(repo_path: &Path) -> Result<Vec<String>> {
+    if use_jj_backend(repo_path) {
+        return Ok(crate::jj::diff::list_branches(repo_path)?);
+    }
     let repo = super::open_repo_at(repo_path)?;
     let mut branches = Vec::new();
 
@@ -538,6 +576,9 @@ pub fn list_branches(repo_path: &Path) -> Result<Vec<String>> {
 /// Delegates to `GitWorktree::detect_default_branch` which also checks
 /// remote tracking refs as a fallback.
 pub fn get_default_branch(repo_path: &Path) -> Result<String> {
+    if use_jj_backend(repo_path) {
+        return Ok(crate::jj::diff::get_default_branch(repo_path)?);
+    }
     let git_wt = super::GitWorktree::new(repo_path.to_path_buf())?;
     git_wt.detect_default_branch()
 }
@@ -1053,5 +1094,106 @@ mod tests {
 
         let loaded = get_working_file_content(dir.path(), Path::new("test.txt")).unwrap();
         assert_eq!(loaded, content);
+    }
+
+    /// Set up a main jj repo with one commit and a `main` bookmark, plus a
+    /// workspace at `<temp>/ws`. The workspace has only `.jj/` (the broken
+    /// case from the jj-feature-parity tracker). Returns
+    /// (workspace dir, main repo holder, isolated home), or `None` when
+    /// `jj` isn't installed.
+    fn setup_jj_workspace() -> Option<(PathBuf, TempDir, TempDir)> {
+        let home = TempDir::new().ok()?;
+        let main = TempDir::new().ok()?;
+        let init = std::process::Command::new("jj")
+            .args(["git", "init", main.path().to_str()?])
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .output()
+            .ok()?;
+        if !init.status.success() {
+            return None;
+        }
+        let run = |args: &[&str], cwd: &Path| -> bool {
+            std::process::Command::new("jj")
+                .args(args)
+                .current_dir(cwd)
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", home.path())
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        fs::write(main.path().join("seed.txt"), "seed\n").ok()?;
+        if !run(&["describe", "-m", "base"], main.path()) {
+            return None;
+        }
+        if !run(&["bookmark", "create", "main", "-r", "@"], main.path()) {
+            return None;
+        }
+        let ws_path = main.path().parent().unwrap().join(format!(
+            "ws-{}",
+            main.path().file_name().unwrap().to_string_lossy()
+        ));
+        if !run(&["workspace", "add", ws_path.to_str()?], main.path()) {
+            return None;
+        }
+        // Sanity check: the workspace must lack `.git/` for the test to be
+        // meaningful (otherwise we'd be exercising the git backend).
+        assert!(
+            !ws_path.join(".git").exists(),
+            "expected workspace to lack .git/, found one at {}",
+            ws_path.display()
+        );
+        Some((ws_path, main, home))
+    }
+
+    fn jj_run(repo: &Path, home: &Path, args: &[&str]) -> bool {
+        std::process::Command::new("jj")
+            .args(args)
+            .current_dir(repo)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn compute_changed_files_routes_to_jj_for_workspace_without_git() {
+        let Some((ws, _main, home)) = setup_jj_workspace() else {
+            return;
+        };
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("XDG_CONFIG_HOME", home.path());
+
+        fs::write(ws.join("new.txt"), "fresh\n").unwrap();
+        assert!(jj_run(&ws, home.path(), &["describe", "-m", "feature"]));
+
+        let files = compute_changed_files(&ws, "main").expect("routes to jj backend");
+        assert!(
+            files.iter().any(|f| f.path == Path::new("new.txt")),
+            "expected new.txt in changed files, got {files:?}"
+        );
+
+        std::env::remove_var("HOME");
+        std::env::remove_var("XDG_CONFIG_HOME");
+        std::fs::remove_dir_all(&ws).ok();
+    }
+
+    #[test]
+    fn check_merge_base_status_routes_to_jj_for_workspace_without_git() {
+        let Some((ws, _main, home)) = setup_jj_workspace() else {
+            return;
+        };
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("XDG_CONFIG_HOME", home.path());
+
+        // `main` bookmark exists -- expect no warning even though there's no .git/.
+        let warn = check_merge_base_status(&ws, "main");
+        assert!(warn.is_none(), "expected no warning, got {warn:?}");
+
+        std::env::remove_var("HOME");
+        std::env::remove_var("XDG_CONFIG_HOME");
+        std::fs::remove_dir_all(&ws).ok();
     }
 }
