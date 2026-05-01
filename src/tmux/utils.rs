@@ -3,6 +3,41 @@
 use std::process::Command;
 use std::sync::OnceLock;
 
+/// Remove OSC (Operating System Command) escape sequences while preserving
+/// CSI/SGR. Handles both BEL (`\x07`) and ST (`\x1b\\`) terminators.
+///
+/// `ansi_to_tui` 8.0.1 only recognizes BEL terminators, so an
+/// ST-terminated OSC 8 hyperlink (the form Claude Code emits) makes its
+/// parser swallow the rest of the buffer. Pre-stripping OSC keeps the
+/// link's visible text and any trailing content while leaving CSI bytes
+/// for `ansi_to_tui` to colorize.
+pub fn strip_osc(content: &str) -> String {
+    let bytes = content.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b']') {
+            let mut j = i + 2;
+            while j < bytes.len() {
+                if bytes[j] == 0x07 {
+                    j += 1;
+                    break;
+                }
+                if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
+                    j += 2;
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn strip_ansi(content: &str) -> String {
     let mut result = content.to_string();
 
@@ -266,6 +301,37 @@ mod tests {
     #[test]
     fn test_strip_ansi_osc_sequences() {
         assert_eq!(strip_ansi("\x1b]0;Window Title\x07text"), "text");
+    }
+
+    #[test]
+    fn test_strip_osc_bel_terminated() {
+        assert_eq!(strip_osc("a\x1b]0;title\x07b"), "ab");
+    }
+
+    #[test]
+    fn test_strip_osc_st_terminated() {
+        assert_eq!(strip_osc("a\x1b]8;;https://x.test\x1b\\b"), "ab");
+    }
+
+    #[test]
+    fn test_strip_osc_preserves_csi() {
+        assert_eq!(
+            strip_osc("\x1b[31m\x1b]8;;https://x.test\x1b\\link\x1b]8;;\x1b\\\x1b[0m tail"),
+            "\x1b[31mlink\x1b[0m tail"
+        );
+    }
+
+    #[test]
+    fn test_strip_osc_unterminated_drops_to_end() {
+        assert_eq!(strip_osc("keep \x1b]8;;truncated"), "keep ");
+    }
+
+    #[test]
+    fn test_strip_osc_no_op_when_absent() {
+        assert_eq!(
+            strip_osc("plain \x1b[1mbold\x1b[0m"),
+            "plain \x1b[1mbold\x1b[0m"
+        );
     }
 
     #[test]

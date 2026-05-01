@@ -7,6 +7,7 @@ use ratatui::prelude::*;
 use ratatui::widgets::*;
 
 use crate::session::Instance;
+use crate::tmux::utils::strip_osc;
 use crate::tui::styles::Theme;
 
 pub struct Preview;
@@ -386,9 +387,8 @@ fn format_scroll_indicator(
 }
 
 fn parse_output_text(content: &str) -> Text<'static> {
-    content
-        .into_text()
-        .unwrap_or_else(|_| Text::from(content.to_string()))
+    let cleaned = strip_osc(content);
+    cleaned.into_text().unwrap_or_else(|_| Text::from(cleaned))
 }
 
 fn shorten_path(path: &str) -> String {
@@ -528,6 +528,73 @@ mod tests {
         assert_eq!(
             format_scroll_indicator(100, 20, 500),
             Some(" [80/80] ".to_string())
+        );
+    }
+
+    fn collect_text(text: &Text<'_>) -> String {
+        text.lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Claude Code emits OSC 8 hyperlinks terminated by ST (`\x1b\\`).
+    /// `ansi_to_tui` 8.0.1 only recognizes BEL terminators, so an
+    /// ST-terminated OSC sequence makes its parser swallow the rest of
+    /// the buffer. The preview must keep the link's visible text and
+    /// any content that follows the closing sequence.
+    #[test]
+    fn parse_output_text_preserves_text_around_osc8_st_terminated() {
+        let input = "before \x1b]8;;https://example.com\x1b\\link text\x1b]8;;\x1b\\ after";
+        let parsed = parse_output_text(input);
+        let rendered = collect_text(&parsed);
+        assert!(
+            rendered.contains("link text"),
+            "link label missing: {rendered:?}"
+        );
+        assert!(
+            rendered.contains(" after"),
+            "trailing text missing: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("https://example.com"),
+            "URL leaked into rendered text: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn parse_output_text_preserves_text_around_osc8_bel_terminated() {
+        let input = "before \x1b]8;;https://example.com\x07link text\x1b]8;;\x07 after";
+        let parsed = parse_output_text(input);
+        let rendered = collect_text(&parsed);
+        assert!(rendered.contains("link text"), "got: {rendered:?}");
+        assert!(rendered.contains(" after"), "got: {rendered:?}");
+    }
+
+    #[test]
+    fn parse_output_text_keeps_csi_color_around_osc8() {
+        // Red ESC[31m ... ESC[0m wrapping an OSC8 link. ansi_to_tui
+        // should still produce a styled span for the colored run.
+        let input = "\x1b[31m\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\x1b[0m tail";
+        let parsed = parse_output_text(input);
+        let rendered = collect_text(&parsed);
+        assert!(rendered.contains("link"), "got: {rendered:?}");
+        assert!(rendered.contains(" tail"), "got: {rendered:?}");
+        let has_red = parsed.lines.iter().any(|line| {
+            line.spans.iter().any(|s| {
+                s.content.as_ref().contains("link")
+                    && s.style.fg == Some(ratatui::style::Color::Red)
+            })
+        });
+        assert!(
+            has_red,
+            "expected red-styled span around link, got {parsed:?}"
         );
     }
 }
