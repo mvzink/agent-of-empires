@@ -39,7 +39,9 @@ pub fn strip_osc(content: &str) -> String {
 }
 
 pub fn strip_ansi(content: &str) -> String {
-    let mut result = content.to_string();
+    // Strip OSC first so ST-terminated sequences (\x1b\\) don't leave
+    // dangling escape bytes that the CSI loop would then misinterpret.
+    let mut result = strip_osc(content);
 
     while let Some(start) = result.find("\x1b[") {
         let rest = &result[start + 2..];
@@ -48,14 +50,6 @@ pub fn strip_ansi(content: &str) -> String {
             .map(|i| i + 1)
             .unwrap_or(rest.len());
         result = format!("{}{}", &result[..start], &result[start + 2 + end_offset..]);
-    }
-
-    while let Some(start) = result.find("\x1b]") {
-        if let Some(end) = result[start..].find('\x07') {
-            result = format!("{}{}", &result[..start], &result[start + end + 1..]);
-        } else {
-            break;
-        }
     }
 
     result
@@ -301,6 +295,20 @@ mod tests {
     #[test]
     fn test_strip_ansi_osc_sequences() {
         assert_eq!(strip_ansi("\x1b]0;Window Title\x07text"), "text");
+    }
+
+    /// Status detection runs `strip_ansi` on capture-pane output before
+    /// substring matching. Claude Code emits OSC 8 hyperlinks terminated
+    /// by ST (`\x1b\\`); the previous implementation only stripped
+    /// BEL-terminated OSC, leaving ST-terminated sequences (and the
+    /// trailing escape bytes) embedded in the cleaned output where they
+    /// could break adjacent matches.
+    #[test]
+    fn test_strip_ansi_osc_st_terminated() {
+        assert_eq!(
+            strip_ansi("before \x1b]8;;https://x.test\x1b\\link\x1b]8;;\x1b\\ after"),
+            "before link after"
+        );
     }
 
     #[test]
