@@ -85,6 +85,10 @@ pub fn is_dirty_worktree_error(error: &str) -> bool {
 /// the caller treats this as "no list available" and falls back to the bare
 /// stderr.
 pub fn list_dirty_files(worktree_path: &Path) -> Vec<String> {
+    if crate::jj::JjWorkspace::is_jj_repo(worktree_path) && !worktree_path.join(".git").exists() {
+        return list_dirty_files_jj(worktree_path);
+    }
+
     let Ok(repo) = open_repo_at(worktree_path) else {
         return Vec::new();
     };
@@ -102,6 +106,45 @@ pub fn list_dirty_files(worktree_path: &Path) -> Vec<String> {
     for entry in statuses.iter() {
         let path = entry.path().unwrap_or("<unreadable path>").to_string();
         let label = describe_status(entry.status());
+        out.push(format!("{} {}", label, path));
+    }
+    out
+}
+
+/// Parse `jj diff --summary -r @` (changes from the working-copy parent to the
+/// working copy itself) and produce `"<status> <path>"` entries matching the
+/// libgit2 path. jj has no "untracked" -- new files become `A` automatically.
+fn list_dirty_files_jj(worktree_path: &Path) -> Vec<String> {
+    let output = std::process::Command::new("jj")
+        .args(["diff", "--summary", "-r", "@"])
+        .current_dir(worktree_path)
+        .output();
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let mut chars = line.chars();
+        let Some(status_char) = chars.next() else {
+            continue;
+        };
+        let Some(sep) = chars.next() else { continue };
+        if sep != ' ' {
+            continue;
+        }
+        let path: String = chars.collect();
+        let label = match status_char {
+            'A' => "added   ",
+            'M' => "modified",
+            'D' => "deleted ",
+            'R' => "renamed ",
+            'C' => "changed ",
+            _ => continue,
+        };
         out.push(format!("{} {}", label, path));
     }
     out
@@ -403,6 +446,72 @@ mod tests {
     fn test_list_dirty_files_returns_empty_for_non_repo() {
         let dir = tempfile::TempDir::new().unwrap();
         assert!(list_dirty_files(dir.path()).is_empty());
+    }
+
+    fn setup_jj_workspace_with_changes(
+    ) -> Option<(std::path::PathBuf, tempfile::TempDir, tempfile::TempDir)> {
+        use std::process::Command;
+        let home = tempfile::TempDir::new().ok()?;
+        let main = tempfile::TempDir::new().ok()?;
+        if !Command::new("jj")
+            .args(["git", "init", main.path().to_str()?])
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .output()
+            .ok()?
+            .status
+            .success()
+        {
+            return None;
+        }
+        let run = |args: &[&str], cwd: &Path| -> bool {
+            Command::new("jj")
+                .args(args)
+                .current_dir(cwd)
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", home.path())
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        std::fs::write(main.path().join("seed.txt"), "seed\n").ok()?;
+        if !run(&["describe", "-m", "base"], main.path()) {
+            return None;
+        }
+        let ws_path = main.path().parent().unwrap().join(format!(
+            "ws-dirty-{}",
+            main.path().file_name().unwrap().to_string_lossy()
+        ));
+        if !run(&["workspace", "add", ws_path.to_str()?], main.path()) {
+            return None;
+        }
+        // Create a fresh, non-empty change in the workspace.
+        std::fs::write(ws_path.join("new.txt"), "fresh\n").ok()?;
+        // Need to use an env-aware caller for the jj describe in the workspace.
+        if !run(&["describe", "-m", "ws-change"], &ws_path) {
+            return None;
+        }
+        Some((ws_path, main, home))
+    }
+
+    #[test]
+    fn list_dirty_files_handles_jj_workspace() {
+        let Some((ws, _main, home)) = setup_jj_workspace_with_changes() else {
+            return;
+        };
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("XDG_CONFIG_HOME", home.path());
+
+        let dirty = list_dirty_files(&ws);
+        assert!(
+            dirty.iter().any(|s| s.contains("new.txt")),
+            "expected new.txt in dirty list, got {dirty:?}"
+        );
+        assert!(dirty.iter().any(|s| s.starts_with("added   ")));
+
+        std::env::remove_var("HOME");
+        std::env::remove_var("XDG_CONFIG_HOME");
+        std::fs::remove_dir_all(&ws).ok();
     }
 
     #[test]
