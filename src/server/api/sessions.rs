@@ -86,10 +86,7 @@ impl SessionResponse {
                 .as_ref()
                 .map(|w| w.main_repo_path.clone()),
             is_sandboxed: inst.is_sandboxed(),
-            has_managed_worktree: inst
-                .worktree_info
-                .as_ref()
-                .is_some_and(|w| w.managed_by_aoe),
+            has_managed_worktree: inst.has_managed_cleanup_target(),
             has_terminal: inst.terminal_info.is_some(),
             profile: inst.source_profile.clone(),
             cleanup_defaults: CleanupDefaults {
@@ -1384,6 +1381,26 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn session_response_has_managed_worktree_includes_jj() {
+        // jj-only sessions still own a working copy that aoe is responsible
+        // for, so the web client should see has_managed_worktree=true and
+        // surface the cleanup option.
+        let mut inst = make_test_instance();
+        inst.jj_workspace_info = Some(crate::session::JjWorkspaceInfo {
+            workspace_path: "/tmp/jj-ws".to_string(),
+            main_repo_path: "/tmp/main".to_string(),
+            managed_by_aoe: true,
+            revision: None,
+            created_at: chrono::Utc::now(),
+        });
+        let resp = SessionResponse::from_instance(&inst, false);
+        assert!(
+            resp.has_managed_worktree,
+            "managed jj workspace must be reported as a managed worktree to the web client",
+        );
     }
 
     #[test]
