@@ -145,24 +145,9 @@ impl HomeView {
                 });
 
                 if let Some(inst) = self.get_instance(&session_id) {
-                    let delete_worktree = options.delete_worktrees
-                        && (inst
-                            .worktree_info
-                            .as_ref()
-                            .is_some_and(|wt| wt.managed_by_aoe)
-                            || inst
-                                .workspace_info
-                                .as_ref()
-                                .is_some_and(|ws| ws.cleanup_on_delete));
-                    let delete_branch = options.delete_branches
-                        && (inst
-                            .worktree_info
-                            .as_ref()
-                            .is_some_and(|wt| wt.managed_by_aoe)
-                            || inst
-                                .workspace_info
-                                .as_ref()
-                                .is_some_and(|ws| ws.cleanup_on_delete));
+                    let has_cleanup_target = inst.has_managed_cleanup_target();
+                    let delete_worktree = options.delete_worktrees && has_cleanup_target;
+                    let delete_branch = options.delete_branches && has_cleanup_target;
                     let delete_sandbox = options.delete_containers
                         && inst.sandbox_info.as_ref().is_some_and(|s| s.enabled);
                     let request = DeletionRequest {
@@ -206,13 +191,7 @@ impl HomeView {
     pub(super) fn group_has_managed_worktrees(&self, group_path: &str, prefix: &str) -> bool {
         self.instances().iter().any(|i| {
             (i.group_path == group_path || i.group_path.starts_with(prefix))
-                && (i.worktree_info.as_ref().is_some_and(|wt| wt.managed_by_aoe)
-                    || i.workspace_info
-                        .as_ref()
-                        .is_some_and(|ws| ws.cleanup_on_delete)
-                    || i.jj_workspace_info
-                        .as_ref()
-                        .is_some_and(|jj| jj.managed_by_aoe))
+                && i.has_managed_cleanup_target()
         })
     }
 

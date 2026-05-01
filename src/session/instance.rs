@@ -447,6 +447,23 @@ impl Instance {
         self.workspace_info.is_some()
     }
 
+    /// True when this session owns a working-copy resource (git worktree,
+    /// project workspace, or jj workspace) that aoe is responsible for
+    /// removing on deletion.
+    pub fn has_managed_cleanup_target(&self) -> bool {
+        self.worktree_info
+            .as_ref()
+            .is_some_and(|wt| wt.managed_by_aoe)
+            || self
+                .workspace_info
+                .as_ref()
+                .is_some_and(|ws| ws.cleanup_on_delete)
+            || self
+                .jj_workspace_info
+                .as_ref()
+                .is_some_and(|jj| jj.managed_by_aoe)
+    }
+
     pub fn is_sandboxed(&self) -> bool {
         self.sandbox_info.as_ref().is_some_and(|s| s.enabled)
     }
@@ -2122,6 +2139,35 @@ mod tests {
         assert!(
             !json.contains("\"revision\""),
             "revision=None should be skipped; got: {json}"
+        );
+    }
+
+    #[test]
+    fn test_has_managed_cleanup_target_jj_only() {
+        let mut inst = Instance::new("Test", "/tmp/jj-ws");
+        assert!(
+            !inst.has_managed_cleanup_target(),
+            "fresh instance has nothing to clean up",
+        );
+
+        inst.jj_workspace_info = Some(JjWorkspaceInfo {
+            workspace_path: "/tmp/jj-ws".to_string(),
+            main_repo_path: "/tmp/main".to_string(),
+            managed_by_aoe: true,
+            revision: None,
+            created_at: Utc::now(),
+        });
+        assert!(
+            inst.has_managed_cleanup_target(),
+            "managed jj workspace must count as a cleanup target",
+        );
+
+        if let Some(jj) = inst.jj_workspace_info.as_mut() {
+            jj.managed_by_aoe = false;
+        }
+        assert!(
+            !inst.has_managed_cleanup_target(),
+            "user-owned jj workspace must not be reported as cleanup target",
         );
     }
 
