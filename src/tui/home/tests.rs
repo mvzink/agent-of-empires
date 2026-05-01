@@ -2551,6 +2551,76 @@ fn test_apply_creation_results_returns_session_id() {
     );
 }
 
+/// When the source path is a jj repo and the user left the title blank,
+/// the stub shown in the session list during provisioning should already
+/// be a civilization name, not the revset they typed in the worktree
+/// field. Otherwise the title flickers from e.g. `@` to `Aztec` once
+/// build_instance finishes.
+#[test]
+#[serial]
+fn request_creation_stub_for_jj_uses_civilization_title_not_revset() {
+    use crate::session::civilizations;
+    use crate::tui::dialogs::NewSessionData;
+
+    let temp = TempDir::new().unwrap();
+    setup_test_home(&temp);
+
+    // Initialize a jj repo in a separate dir under HOME.
+    let project_dir = temp.path().join("jjproject");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let init = std::process::Command::new("jj")
+        .args(["git", "init", project_dir.to_str().unwrap()])
+        .output();
+    let Ok(out) = init else { return };
+    if !out.status.success() {
+        return;
+    }
+
+    let tools = AvailableTools::with_tools(&["claude"]);
+    let mut view = HomeView::new(Some("default".to_string()), tools).unwrap();
+    view.group_by = crate::session::config::GroupByMode::Manual;
+    view.flat_items = view.build_flat_items();
+    view.update_selected();
+
+    let data = NewSessionData {
+        profile: "default".to_string(),
+        title: String::new(),
+        path: project_dir.to_str().unwrap().to_string(),
+        group: String::new(),
+        tool: "claude".to_string(),
+        worktree_branch: Some("@".to_string()),
+        create_new_branch: false,
+        extra_repo_paths: Vec::new(),
+        sandbox: false,
+        sandbox_image: String::new(),
+        yolo_mode: false,
+        extra_env: Vec::new(),
+        extra_args: String::new(),
+        command_override: String::new(),
+    };
+
+    view.request_creation(data, None);
+
+    let stub_id = view
+        .creating_stub_id
+        .clone()
+        .expect("creating_stub_id should be set");
+    let stub = view
+        .get_instance(&stub_id)
+        .expect("stub instance should exist");
+
+    assert_ne!(
+        stub.title, "@",
+        "jj revset should not appear as stub title; got {}",
+        stub.title
+    );
+    assert!(
+        civilizations::CIVILIZATIONS.contains(&stub.title.as_str()),
+        "expected civilization name as stub title; got {}",
+        stub.title
+    );
+}
+
 #[test]
 fn test_project_group_name_uses_last_path_segment() {
     use super::project_group_name;

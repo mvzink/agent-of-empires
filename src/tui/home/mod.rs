@@ -749,9 +749,19 @@ impl HomeView {
     /// can see progress in the preview pane while continuing to use the TUI.
     pub fn request_creation(
         &mut self,
-        data: NewSessionData,
+        mut data: NewSessionData,
         hooks: Option<crate::session::HooksConfig>,
     ) {
+        // For jj sessions the worktree-field input is a revset, not a name,
+        // so don't show it as the stub title. Resolve a civilization name
+        // up front and pin it via data.title so the builder agrees.
+        let path_is_jj = crate::jj::JjWorkspace::is_jj_repo(std::path::Path::new(&data.path));
+        if data.title.is_empty() && path_is_jj {
+            let existing_titles: Vec<&str> =
+                self.instances.iter().map(|i| i.title.as_str()).collect();
+            data.title = crate::session::civilizations::generate_random_title(&existing_titles);
+        }
+
         // Build a stub instance to show in the list while creation runs
         let stub_title = if data.title.is_empty() {
             data.worktree_branch
