@@ -5,6 +5,7 @@ use clap::Subcommand;
 use std::path::{Path, PathBuf};
 
 use crate::git::GitWorktree;
+use crate::jj::JjWorkspace;
 use crate::session::Storage;
 
 #[derive(Subcommand)]
@@ -38,8 +39,15 @@ pub async fn run(profile: &str, command: WorktreeCommands) -> Result<()> {
 async fn list_worktrees() -> Result<()> {
     let current_dir = std::env::current_dir()?;
 
+    // Prefer jj when the cwd is a jj workspace -- including colocated repos
+    // -- because jj has full insight into all attached workspaces, while
+    // git's worktree list would only show the underlying git worktrees.
+    if JjWorkspace::is_jj_repo(&current_dir) {
+        return list_jj_workspaces(&current_dir);
+    }
+
     if !GitWorktree::is_git_repo(&current_dir) {
-        bail!("Not in a git repository\nTip: Navigate to a git repository first");
+        bail!("Not in a git or jj repository\nTip: Navigate to a git or jj repository first");
     }
 
     let main_repo = GitWorktree::find_main_repo(&current_dir)?;
@@ -73,6 +81,28 @@ async fn list_worktrees() -> Result<()> {
 
     println!("\nTotal: {} worktrees", worktrees.len());
 
+    Ok(())
+}
+
+fn list_jj_workspaces(current_dir: &Path) -> Result<()> {
+    let jj_ws = JjWorkspace::new(current_dir.to_path_buf())?;
+    let workspaces = jj_ws.list_workspaces()?;
+
+    println!("Jujutsu Workspaces:\n");
+    println!("{:<40} {:<20} {:<14}", "PATH", "NAME", "@-CHANGE");
+    println!("{}", "=".repeat(80));
+
+    for ws in &workspaces {
+        let shortened_path = shorten_path(&ws.path);
+        let change = if ws.change_id.is_empty() {
+            "(unknown)".to_string()
+        } else {
+            ws.change_id.clone()
+        };
+        println!("{:<40} {:<20} {:<14}", shortened_path, ws.name, change);
+    }
+
+    println!("\nTotal: {} workspaces", workspaces.len());
     Ok(())
 }
 
@@ -176,7 +206,24 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
 
     // Find worktrees not associated with any session
     let current_dir = std::env::current_dir()?;
-    if GitWorktree::is_git_repo(&current_dir) {
+    let mut orphaned_jj_workspaces: Vec<crate::jj::JjWorkspaceEntry> = Vec::new();
+
+    if JjWorkspace::is_jj_repo(&current_dir) {
+        let jj_ws = JjWorkspace::new(current_dir.clone())?;
+        for ws in jj_ws.list_workspaces()? {
+            // Skip the workspace that hosts the main repo's `.jj/` -- jj
+            // refuses to forget its own primary, and the user wouldn't
+            // want it removed anyway.
+            if ws.name == "default" {
+                continue;
+            }
+            let path_str = ws.path.to_string_lossy().to_string();
+            let is_tracked = instances.iter().any(|inst| inst.project_path == path_str);
+            if !is_tracked {
+                orphaned_jj_workspaces.push(ws);
+            }
+        }
+    } else if GitWorktree::is_git_repo(&current_dir) {
         let main_repo = GitWorktree::find_main_repo(&current_dir)?;
         let git_wt = GitWorktree::new(main_repo)?;
         let worktrees = git_wt.list_worktrees()?;
@@ -198,7 +245,10 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
         }
     }
 
-    if orphaned_sessions.is_empty() && orphaned_worktrees.is_empty() {
+    if orphaned_sessions.is_empty()
+        && orphaned_worktrees.is_empty()
+        && orphaned_jj_workspaces.is_empty()
+    {
         println!("✓ No orphaned worktrees or sessions found");
         return Ok(());
     }
@@ -224,12 +274,27 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
         println!();
     }
 
+    if !orphaned_jj_workspaces.is_empty() {
+        println!("Orphaned jj Workspaces (workspace exists but no session):\n");
+        for ws in &orphaned_jj_workspaces {
+            println!("  • {}", ws.path.display());
+            println!("    Name: {}", ws.name);
+        }
+        println!();
+    }
+
     if !force {
         println!("This is a dry-run. Use --force to actually remove orphaned items.");
         println!();
         println!("What would be cleaned up:");
         println!("  - {} orphaned sessions", orphaned_sessions.len());
         println!("  - {} orphaned worktrees", orphaned_worktrees.len());
+        if !orphaned_jj_workspaces.is_empty() {
+            println!(
+                "  - {} orphaned jj workspaces",
+                orphaned_jj_workspaces.len()
+            );
+        }
         return Ok(());
     }
 
@@ -242,6 +307,12 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
         "  - Delete {} worktree directories",
         orphaned_worktrees.len()
     );
+    if !orphaned_jj_workspaces.is_empty() {
+        println!(
+            "  - Forget and delete {} jj workspace directories",
+            orphaned_jj_workspaces.len()
+        );
+    }
     print!("(y/N): ");
     io::stdout().flush()?;
 
@@ -282,6 +353,23 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
                 }
                 Err(e) => {
                     eprintln!("✗ Failed to remove {}: {}", wt.path.display(), e);
+                }
+            }
+        }
+    }
+
+    // Remove orphaned jj workspaces
+    if !orphaned_jj_workspaces.is_empty() {
+        let current_dir = std::env::current_dir()?;
+        let jj_ws = JjWorkspace::new(current_dir)?;
+        for ws in &orphaned_jj_workspaces {
+            match jj_ws.remove_workspace(&ws.path) {
+                Ok(_) => {
+                    println!("✓ Removed jj workspace: {}", ws.path.display());
+                    removed_count += 1;
+                }
+                Err(e) => {
+                    eprintln!("✗ Failed to remove {}: {}", ws.path.display(), e);
                 }
             }
         }

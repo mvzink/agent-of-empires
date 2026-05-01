@@ -9,4 +9,4 @@ pub mod diff;
 pub mod error;
 mod workspace;
 
-pub use workspace::JjWorkspace;
+pub use workspace::{JjWorkspace, JjWorkspaceEntry};

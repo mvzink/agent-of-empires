@@ -7,6 +7,21 @@ use std::path::{Path, PathBuf};
 
 use super::error::{JjError, Result};
 
+/// One row from `jj workspace list`. Mirrors `crate::git::WorktreeEntry`
+/// for parity with the `aoe worktree list/cleanup` CLI surface, except a
+/// jj workspace is identified by a name (not a branch).
+#[derive(Debug, Clone)]
+pub struct JjWorkspaceEntry {
+    /// Absolute path to the workspace root.
+    pub path: PathBuf,
+    /// Workspace name (`default` for the original workspace, or whatever
+    /// `--name` was passed to `jj workspace add`).
+    pub name: String,
+    /// Short change-id of the workspace's working-copy commit. Empty when
+    /// the working-copy commit could not be summarized.
+    pub change_id: String,
+}
+
 pub struct JjWorkspace {
     pub repo_path: PathBuf,
 }
@@ -75,6 +90,40 @@ impl JjWorkspace {
         }
 
         Ok(())
+    }
+
+    /// List all workspaces attached to this repo. Each entry has the
+    /// workspace's name, absolute path, and the short change-id of its
+    /// working-copy commit. Uses a tab-delimited template so paths
+    /// containing spaces survive the round-trip intact.
+    pub fn list_workspaces(&self) -> Result<Vec<JjWorkspaceEntry>> {
+        let template = "self.name() ++ \"\\t\" ++ self.root() ++ \"\\t\" ++ \
+                        self.target().change_id().short() ++ \"\\n\"";
+        let output = std::process::Command::new("jj")
+            .args(["workspace", "list", "-T", template])
+            .current_dir(&self.repo_path)
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(JjError::CommandFailed(stderr));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut entries = Vec::new();
+        for line in stdout.lines() {
+            let mut parts = line.splitn(3, '\t');
+            let name = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("").to_string();
+            let change_id = parts.next().unwrap_or("").to_string();
+            if name.is_empty() || path.is_empty() {
+                continue;
+            }
+            entries.push(JjWorkspaceEntry {
+                path: PathBuf::from(path),
+                name,
+                change_id,
+            });
+        }
+        Ok(entries)
     }
 
     /// Forget the workspace at `path` and delete its directory. Running
@@ -288,6 +337,44 @@ mod tests {
         assert!(
             !stdout.lines().any(|l| l == "path-basename"),
             "workspace should NOT use path basename when name is given; got: {stdout}"
+        );
+    }
+
+    #[test]
+    fn list_workspaces_returns_default_for_fresh_repo() {
+        let Some(dir) = setup_test_jj_repo() else {
+            return;
+        };
+        let ws = JjWorkspace::new(dir.path().to_path_buf()).unwrap();
+        let entries = ws.list_workspaces().unwrap();
+        assert!(
+            entries.iter().any(|e| e.name == "default"),
+            "expected 'default' workspace, got {entries:?}"
+        );
+    }
+
+    #[test]
+    fn list_workspaces_includes_added_workspace() {
+        let Some(dir) = setup_test_jj_repo() else {
+            return;
+        };
+        let ws = JjWorkspace::new(dir.path().to_path_buf()).unwrap();
+        let target_parent = TempDir::new().unwrap();
+        let target = target_parent.path().join("extra");
+        ws.create_workspace(&target, None, Some("extra")).unwrap();
+
+        let entries = ws.list_workspaces().unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"default"), "got {names:?}");
+        assert!(names.contains(&"extra"), "got {names:?}");
+        // Path on the 'extra' entry should be the workspace root we created.
+        let extra_entry = entries.iter().find(|e| e.name == "extra").unwrap();
+        assert_eq!(
+            extra_entry.path.canonicalize().unwrap(),
+            target.canonicalize().unwrap(),
+            "expected path {} got {}",
+            target.display(),
+            extra_entry.path.display()
         );
     }
 
