@@ -468,6 +468,24 @@ pub async fn delete_session(
     }
 }
 
+/// Resolve the worktree branch from the request body.
+///
+/// Empty string means "no caller-supplied branch": auto-generate a
+/// civilization name (used as both branch and session title). Explicit
+/// non-empty values, and `None`, pass through unchanged.
+fn resolve_worktree_branch(
+    requested: Option<String>,
+    _repo_path: &std::path::Path,
+    existing_titles: &[&str],
+) -> Option<String> {
+    match requested {
+        Some(b) if b.is_empty() => Some(
+            crate::session::civilizations::generate_random_title(existing_titles),
+        ),
+        other => other,
+    }
+}
+
 // --- Create session ---
 
 #[derive(Deserialize)]
@@ -595,16 +613,12 @@ pub async fn create_session(
             .filter(|s| !s.is_empty())
             .collect();
 
-        // When worktree_branch is empty string, generate a name from civilizations.
-        // The generated name is used as both title and branch.
         let title = body.title.unwrap_or_default();
-        let worktree_branch = match body.worktree_branch {
-            Some(b) if b.is_empty() => {
-                let generated = crate::session::civilizations::generate_random_title(&title_refs);
-                Some(generated)
-            }
-            other => other,
-        };
+        let worktree_branch = resolve_worktree_branch(
+            body.worktree_branch,
+            std::path::Path::new(&body.path),
+            &title_refs,
+        );
         // If title is empty and we generated a branch name, use it as the title too
         let title = if title.is_empty() {
             worktree_branch.clone().unwrap_or_default()
@@ -1596,6 +1610,31 @@ mod tests {
             &changed(&["changed.txt"]),
         );
         assert!(ok.is_ok(), "expected Ok, got {:?}", ok);
+    }
+
+    #[test]
+    fn resolve_worktree_branch_passes_through_explicit_value() {
+        let dir = TempDir::new().unwrap();
+        let result =
+            resolve_worktree_branch(Some("feature-x".to_string()), dir.path(), &[]);
+        assert_eq!(result, Some("feature-x".to_string()));
+    }
+
+    #[test]
+    fn resolve_worktree_branch_returns_none_when_input_is_none() {
+        let dir = TempDir::new().unwrap();
+        assert!(resolve_worktree_branch(None, dir.path(), &[]).is_none());
+    }
+
+    #[test]
+    fn resolve_worktree_branch_generates_civilization_for_empty_branch_in_plain_dir() {
+        let dir = TempDir::new().unwrap();
+        let result = resolve_worktree_branch(Some(String::new()), dir.path(), &[]);
+        let name = result.expect("should auto-generate a civilization name");
+        assert!(
+            crate::session::civilizations::CIVILIZATIONS.contains(&name.as_str()),
+            "expected civilization name, got {name:?}"
+        );
     }
 
     #[test]
