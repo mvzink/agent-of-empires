@@ -34,7 +34,17 @@ impl JjWorkspace {
     /// top of that revset, equivalent to `jj workspace add -r <rev> <path>`.
     /// `revision` accepts any jj change identifier (bookmark, change ID,
     /// `main`, `@-`, etc.), not just bookmarks.
-    pub fn create_workspace(&self, path: &Path, revision: Option<&str>) -> Result<()> {
+    ///
+    /// When `name` is `Some`, the workspace is registered under that name
+    /// (`--name <name>`); otherwise jj defaults to the path's basename.
+    /// Decoupling name from path lets callers use arbitrary revsets without
+    /// polluting the workspace identifier.
+    pub fn create_workspace(
+        &self,
+        path: &Path,
+        revision: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<()> {
         if path.exists() {
             return Err(JjError::WorkspaceAlreadyExists(path.to_path_buf()));
         }
@@ -47,6 +57,10 @@ impl JjWorkspace {
         if let Some(rev) = revision {
             args.push("-r");
             args.push(rev);
+        }
+        if let Some(n) = name {
+            args.push("--name");
+            args.push(n);
         }
         args.push(path_str);
 
@@ -151,7 +165,7 @@ mod tests {
         let target_parent = TempDir::new().unwrap();
         let target = target_parent.path().join("ws");
 
-        ws.create_workspace(&target, None).unwrap();
+        ws.create_workspace(&target, None, None).unwrap();
 
         assert!(target.exists(), "workspace directory should be created");
         assert!(
@@ -168,7 +182,7 @@ mod tests {
         let ws = JjWorkspace::new(dir.path().to_path_buf()).unwrap();
 
         let occupied = TempDir::new().unwrap();
-        let result = ws.create_workspace(occupied.path(), None);
+        let result = ws.create_workspace(occupied.path(), None, None);
 
         assert!(matches!(result, Err(JjError::WorkspaceAlreadyExists(_))));
     }
@@ -204,7 +218,7 @@ mod tests {
         let target_parent = TempDir::new().unwrap();
         let target = target_parent.path().join("ws-at-base");
 
-        ws.create_workspace(&target, Some("base")).unwrap();
+        ws.create_workspace(&target, Some("base"), None).unwrap();
 
         // The new workspace's parent (@-) should be our `base` bookmark.
         let parent = std::process::Command::new("jj")
@@ -227,7 +241,7 @@ mod tests {
         let ws = JjWorkspace::new(dir.path().to_path_buf()).unwrap();
         let target_parent = TempDir::new().unwrap();
         let target = target_parent.path().join("victim");
-        ws.create_workspace(&target, None).unwrap();
+        ws.create_workspace(&target, None, None).unwrap();
         assert!(target.exists());
 
         ws.remove_workspace(&target).unwrap();
@@ -244,6 +258,36 @@ mod tests {
         assert!(
             !stdout.lines().any(|l| l == "victim"),
             "workspace 'victim' should be forgotten; got: {stdout}"
+        );
+    }
+
+    #[test]
+    fn create_workspace_with_explicit_name_uses_that_name_in_jj_listing() {
+        let Some(dir) = setup_test_jj_repo() else {
+            return;
+        };
+        let ws = JjWorkspace::new(dir.path().to_path_buf()).unwrap();
+        let target_parent = TempDir::new().unwrap();
+        // Path basename intentionally differs from the workspace name to
+        // prove the name is taken from the explicit arg, not the path.
+        let target = target_parent.path().join("path-basename");
+
+        ws.create_workspace(&target, None, Some("explicit-name"))
+            .unwrap();
+
+        let listing = std::process::Command::new("jj")
+            .args(["workspace", "list", "-T", "name ++ \"\\n\""])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&listing.stdout);
+        assert!(
+            stdout.lines().any(|l| l == "explicit-name"),
+            "workspace should be named 'explicit-name'; got: {stdout}"
+        );
+        assert!(
+            !stdout.lines().any(|l| l == "path-basename"),
+            "workspace should NOT use path basename when name is given; got: {stdout}"
         );
     }
 

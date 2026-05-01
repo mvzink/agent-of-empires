@@ -345,7 +345,7 @@ mod tests {
 
         let target_parent = tempfile::TempDir::new().unwrap();
         let workspace_path = target_parent.path().join("ws-to-delete");
-        jj.create_workspace(&workspace_path, None).unwrap();
+        jj.create_workspace(&workspace_path, None, None).unwrap();
         assert!(workspace_path.exists());
 
         let mut instance = Instance::new("Test", workspace_path.to_str().unwrap());
@@ -398,7 +398,7 @@ mod tests {
 
         let target_parent = tempfile::TempDir::new().unwrap();
         let workspace_path = target_parent.path().join("user-owned-ws");
-        jj.create_workspace(&workspace_path, None).unwrap();
+        jj.create_workspace(&workspace_path, None, None).unwrap();
 
         let mut instance = Instance::new("Test", workspace_path.to_str().unwrap());
         instance.jj_workspace_info = Some(crate::session::JjWorkspaceInfo {

@@ -293,7 +293,7 @@ pub fn build_instance(
             }
 
             let jj = JjWorkspace::new(main_repo.clone())?;
-            jj.create_workspace(&target, Some(branch))?;
+            jj.create_workspace(&target, Some(branch), Some(&session_id[..8]))?;
 
             final_path = target.to_string_lossy().to_string();
             created_jj_workspace = Some(CreatedJjWorkspace {
