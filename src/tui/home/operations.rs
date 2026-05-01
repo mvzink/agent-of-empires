@@ -209,7 +209,10 @@ impl HomeView {
                 && (i.worktree_info.as_ref().is_some_and(|wt| wt.managed_by_aoe)
                     || i.workspace_info
                         .as_ref()
-                        .is_some_and(|ws| ws.cleanup_on_delete))
+                        .is_some_and(|ws| ws.cleanup_on_delete)
+                    || i.jj_workspace_info
+                        .as_ref()
+                        .is_some_and(|jj| jj.managed_by_aoe))
         })
     }
 

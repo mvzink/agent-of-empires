@@ -1015,6 +1015,40 @@ fn test_group_has_managed_worktrees() {
 
 #[test]
 #[serial]
+fn test_group_has_managed_worktrees_detects_jj_only_session() {
+    use crate::session::JjWorkspaceInfo;
+    use chrono::Utc;
+
+    let temp = TempDir::new().unwrap();
+    setup_test_home(&temp);
+    let storage = Storage::new("test").unwrap();
+
+    let mut inst = Instance::new("jj-session", "/tmp/jj-ws");
+    inst.group_path = "work".to_string();
+    inst.jj_workspace_info = Some(JjWorkspaceInfo {
+        workspace_path: "/tmp/jj-ws".to_string(),
+        main_repo_path: "/tmp/main".to_string(),
+        managed_by_aoe: true,
+        revision: None,
+        created_at: Utc::now(),
+    });
+
+    storage.save(&[inst]).unwrap();
+
+    let tools = AvailableTools::with_tools(&["claude"]);
+    let mut view = HomeView::new(Some("test".to_string()), tools).unwrap();
+    view.group_by = crate::session::config::GroupByMode::Manual;
+    view.flat_items = view.build_flat_items();
+    view.update_selected();
+
+    assert!(
+        view.group_has_managed_worktrees("work", "work/"),
+        "group with only a managed jj workspace should report has-managed-worktrees",
+    );
+}
+
+#[test]
+#[serial]
 fn test_group_has_containers() {
     use crate::session::SandboxInfo;
 
