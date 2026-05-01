@@ -5,6 +5,7 @@
 //! each workspace has its own working-copy commit (`@`), so we don't need
 //! to track a bookmark per workspace the way the git module tracks a branch.
 
+pub mod diff;
 pub mod error;
 mod workspace;
 
