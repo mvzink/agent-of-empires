@@ -323,12 +323,19 @@ fn is_binary_bytes(content: &[u8]) -> bool {
 
 /// Return the names of local bookmarks in this repo. Sorted with `main`
 /// or `master` first when present, mirroring `git::diff::list_branches`.
+///
+/// `jj bookmark list` emits one row per local + tracked-remote pair, so a
+/// bookmark `main` tracking `main@origin` produces two rows both named
+/// `main`. Filtering to non-remote rows would also drop bookmarks that
+/// only live on a remote, so we just dedupe by name instead.
 pub fn list_branches(repo_path: &Path) -> Result<Vec<String>> {
     let out = run_jj(repo_path, &["bookmark", "list", "-T", "name ++ \"\\n\""])?;
+    let mut seen = std::collections::HashSet::new();
     let mut branches: Vec<String> = out
         .lines()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+        .filter(|s| seen.insert(s.clone()))
         .collect();
     branches.sort_by(|a, b| {
         let a_is_main = a == "main" || a == "master";
@@ -344,6 +351,11 @@ pub fn list_branches(repo_path: &Path) -> Result<Vec<String>> {
 
 /// Pick a default base bookmark. Prefers `trunk()` when configured, then
 /// falls back to `main` or `master` if those bookmarks exist locally.
+///
+/// Uses `bookmarks.map(|b| b.name())` rather than the bare `bookmarks`
+/// keyword: the latter renders divergent local/remote bookmarks as
+/// `main*`, which then bubbles up to revset queries as
+/// `bookmark main* not found`.
 pub fn get_default_branch(repo_path: &Path) -> Result<String> {
     let trunk = run_jj(
         repo_path,
@@ -353,7 +365,7 @@ pub fn get_default_branch(repo_path: &Path) -> Result<String> {
             "trunk()",
             "--no-graph",
             "-T",
-            "bookmarks ++ \"\\n\"",
+            "bookmarks.map(|b| b.name()).join(\" \") ++ \"\\n\"",
             "--limit",
             "1",
         ],
@@ -633,6 +645,90 @@ mod tests {
         let warn = with_isolated_env(home.path(), || check_merge_base_status(repo.path(), "nope"));
         assert!(warn.is_some(), "expected warning for missing bookmark");
         assert!(warn.unwrap().contains("not found"));
+    }
+
+    /// Regression: when local `main` and `main@origin` diverge, jj's commit
+    /// template renders `bookmarks` as `main*`. get_default_branch used to
+    /// pick that up verbatim, then revset queries failed with
+    /// "bookmark main* not found".
+    #[test]
+    fn get_default_branch_strips_divergence_marker() {
+        let Some((repo, home)) = setup_jj_repo() else {
+            return;
+        };
+        fs::write(repo.path().join("seed.txt"), "seed\n").unwrap();
+        jj(repo.path(), home.path(), &["describe", "-m", "base"]);
+        jj(
+            repo.path(),
+            home.path(),
+            &["bookmark", "create", "main", "-r", "@"],
+        );
+        // Add a remote and start tracking `main@origin`. jj reports the
+        // bookmark as divergent (no remote target yet) and the bare
+        // `bookmarks` template renders `main*`.
+        jj(
+            repo.path(),
+            home.path(),
+            &[
+                "git",
+                "remote",
+                "add",
+                "origin",
+                "git@example.com:test/repo.git",
+            ],
+        );
+        let _ = Command::new("jj")
+            .args(["bookmark", "track", "main@origin"])
+            .current_dir(repo.path())
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .output();
+
+        let name = with_isolated_env(home.path(), || get_default_branch(repo.path())).unwrap();
+        assert_eq!(
+            name, "main",
+            "default branch must not include divergence marker (`*`); got {name:?}"
+        );
+    }
+
+    /// `jj bookmark list` emits one row per local + tracked-remote pair.
+    /// list_branches must dedupe so the picker doesn't show "main main".
+    #[test]
+    fn list_branches_dedupes_local_and_remote_rows() {
+        let Some((repo, home)) = setup_jj_repo() else {
+            return;
+        };
+        jj(repo.path(), home.path(), &["describe", "-m", "base"]);
+        jj(
+            repo.path(),
+            home.path(),
+            &["bookmark", "create", "main", "-r", "@"],
+        );
+        jj(
+            repo.path(),
+            home.path(),
+            &[
+                "git",
+                "remote",
+                "add",
+                "origin",
+                "git@example.com:test/repo.git",
+            ],
+        );
+        let _ = Command::new("jj")
+            .args(["bookmark", "track", "main@origin"])
+            .current_dir(repo.path())
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .output();
+
+        let branches = with_isolated_env(home.path(), || list_branches(repo.path())).unwrap();
+        let mains: Vec<&String> = branches.iter().filter(|b| b.as_str() == "main").collect();
+        assert_eq!(
+            mains.len(),
+            1,
+            "expected exactly one 'main' entry; got {branches:?}"
+        );
     }
 
     #[test]
