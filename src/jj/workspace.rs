@@ -86,10 +86,31 @@ impl JjWorkspace {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            // jj's `workspace add -r <revset>` creates the workspace dir and
+            // registers it before evaluating the revset, so a bad revset
+            // leaves an orphaned workspace + dir on disk. Best-effort cleanup
+            // so the caller sees the original error AND a clean state.
+            self.try_cleanup_partial_workspace(path, name);
             return Err(JjError::CommandFailed(stderr));
         }
 
         Ok(())
+    }
+
+    /// Remove a half-created workspace from main-repo bookkeeping and disk.
+    /// Errors are swallowed: the caller is already in an error path and the
+    /// real failure reason should surface, not a follow-on cleanup error.
+    fn try_cleanup_partial_workspace(&self, path: &Path, name: Option<&str>) {
+        let resolved_name = name
+            .map(|n| n.to_string())
+            .or_else(|| path.file_name().and_then(|n| n.to_str()).map(String::from));
+        if let Some(n) = resolved_name {
+            let _ = std::process::Command::new("jj")
+                .args(["workspace", "forget", &n])
+                .current_dir(&self.repo_path)
+                .output();
+        }
+        let _ = std::fs::remove_dir_all(path);
     }
 
     /// List all workspaces attached to this repo. Each entry has the
@@ -307,6 +328,45 @@ mod tests {
         assert!(
             !stdout.lines().any(|l| l == "victim"),
             "workspace 'victim' should be forgotten; got: {stdout}"
+        );
+    }
+
+    #[test]
+    fn create_workspace_cleans_up_when_revision_invalid() {
+        // Repro: when the revset doesn't resolve, jj's `workspace add -r` has
+        // already created the workspace directory and registered it in the
+        // main repo before erroring out. Our wrapper must roll that back so
+        // the caller sees the error AND a clean disk + clean workspace list.
+        let Some(dir) = setup_test_jj_repo() else {
+            return;
+        };
+        let ws = JjWorkspace::new(dir.path().to_path_buf()).unwrap();
+        let target_parent = TempDir::new().unwrap();
+        let target = target_parent.path().join("partial");
+        let unique_name = "partial-bad-rev";
+        let bad_revision = "no-such-revision-xyz-aoe-test";
+
+        let result = ws.create_workspace(&target, Some(bad_revision), Some(unique_name));
+        assert!(
+            result.is_err(),
+            "create_workspace must fail when revset doesn't resolve"
+        );
+
+        assert!(
+            !target.exists(),
+            "workspace dir must be cleaned up after failed add; left at {}",
+            target.display()
+        );
+
+        let listing = std::process::Command::new("jj")
+            .args(["workspace", "list", "-T", "name ++ \"\\n\""])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&listing.stdout);
+        assert!(
+            !stdout.lines().any(|l| l == unique_name),
+            "workspace '{unique_name}' must not be left registered in main repo; got: {stdout}"
         );
     }
 
