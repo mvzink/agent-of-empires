@@ -22,9 +22,37 @@ pub struct DeleteOptions {
 #[derive(Clone, Debug, Default)]
 pub struct DeleteDialogConfig {
     pub worktree_branch: Option<String>,
+    /// True when the session is backed by an aoe-managed jj workspace.
+    /// jj workspaces have no bookmark, so we offer the same "delete the
+    /// working copy" choice as for git worktrees but skip the branch
+    /// checkbox.
+    pub has_jj_workspace: bool,
     pub has_sandbox: bool,
     /// Project path used to load repo-level config overrides.
     pub project_path: Option<String>,
+}
+
+impl DeleteDialogConfig {
+    /// Build the dialog config from a session instance, mirroring the
+    /// cleanup-target detection used by the deletion path.
+    pub fn from_instance(inst: &crate::session::Instance) -> Self {
+        let worktree_branch = inst
+            .worktree_info
+            .as_ref()
+            .filter(|wt| wt.managed_by_aoe)
+            .map(|wt| wt.branch.clone())
+            .or_else(|| inst.workspace_info.as_ref().map(|w| w.branch.clone()));
+        let has_jj_workspace = inst
+            .jj_workspace_info
+            .as_ref()
+            .is_some_and(|jj| jj.managed_by_aoe);
+        Self {
+            worktree_branch,
+            has_jj_workspace,
+            has_sandbox: inst.sandbox_info.as_ref().is_some_and(|s| s.enabled),
+            project_path: Some(inst.project_path.clone()),
+        }
+    }
 }
 
 /// Focus states for navigation
@@ -57,15 +85,16 @@ impl UnifiedDeleteDialog {
             None => crate::session::profile_config::resolve_config_or_warn(profile),
         };
 
+        let has_worktree_target = config.worktree_branch.is_some() || config.has_jj_workspace;
         let options = DeleteOptions {
-            delete_worktree: config.worktree_branch.is_some() && user_config.worktree.auto_cleanup,
+            delete_worktree: has_worktree_target && user_config.worktree.auto_cleanup,
             force_delete: false,
             delete_branch: config.worktree_branch.is_some()
                 && user_config.worktree.delete_branch_on_cleanup,
             delete_sandbox: config.has_sandbox && user_config.sandbox.auto_cleanup,
         };
 
-        let initial_focus = if config.worktree_branch.is_some() {
+        let initial_focus = if has_worktree_target {
             FocusElement::WorktreeCheckbox
         } else if config.has_sandbox {
             FocusElement::SandboxCheckbox
@@ -89,12 +118,17 @@ impl UnifiedDeleteDialog {
         options: &DeleteOptions,
     ) -> Vec<FocusElement> {
         let mut elements = Vec::new();
-        if config.worktree_branch.is_some() {
+        let has_worktree_target = config.worktree_branch.is_some() || config.has_jj_workspace;
+        if has_worktree_target {
             elements.push(FocusElement::WorktreeCheckbox);
             if options.delete_worktree {
                 elements.push(FocusElement::ForceCheckbox);
             }
-            elements.push(FocusElement::BranchCheckbox);
+            // jj workspaces don't carry a bookmark; only offer branch
+            // deletion when there's a real git branch to remove.
+            if config.worktree_branch.is_some() {
+                elements.push(FocusElement::BranchCheckbox);
+            }
         }
         if config.has_sandbox {
             elements.push(FocusElement::SandboxCheckbox);
@@ -229,12 +263,16 @@ impl UnifiedDeleteDialog {
     }
 
     pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let has_worktree = self.config.worktree_branch.is_some();
+        let has_branch = self.config.worktree_branch.is_some();
+        let has_worktree_target = has_branch || self.config.has_jj_workspace;
         let has_sandbox = self.config.has_sandbox;
-        let show_force = has_worktree && self.options.delete_worktree;
-        // Count checkbox rows: worktree + force (if worktree checked) + branch (if worktree exists) + sandbox
-        let checkbox_count =
-            if has_worktree { 2 } else { 0 } + (show_force as u16) + (has_sandbox as u16);
+        let show_force = has_worktree_target && self.options.delete_worktree;
+        // Count checkbox rows: worktree + branch (if there's a real git
+        // branch) + force (if worktree checked) + sandbox.
+        let checkbox_count = (has_worktree_target as u16)
+            + (has_branch as u16)
+            + (show_force as u16)
+            + (has_sandbox as u16);
 
         let dialog_width = 55;
         let dialog_height = if checkbox_count > 0 {
@@ -291,14 +329,18 @@ impl UnifiedDeleteDialog {
         chunk_idx += 1; // skip spacer
 
         if checkbox_count > 0 {
-            if let Some(branch) = &self.config.worktree_branch {
+            if has_worktree_target {
                 let focused = self.focus == FocusElement::WorktreeCheckbox;
+                let (label, detail): (&str, Option<&str>) = match &self.config.worktree_branch {
+                    Some(branch) => ("Delete worktree", Some(branch.as_str())),
+                    None => ("Delete jj workspace", None),
+                };
                 self.render_checkbox(
                     frame,
                     chunks[chunk_idx],
                     theme,
-                    "Delete worktree",
-                    Some(branch),
+                    label,
+                    detail,
                     self.options.delete_worktree,
                     focused,
                 );
@@ -317,17 +359,19 @@ impl UnifiedDeleteDialog {
                     chunk_idx += 1;
                 }
 
-                let branch_focused = self.focus == FocusElement::BranchCheckbox;
-                self.render_checkbox(
-                    frame,
-                    chunks[chunk_idx],
-                    theme,
-                    "Delete branch",
-                    Some(branch),
-                    self.options.delete_branch,
-                    branch_focused,
-                );
-                chunk_idx += 1;
+                if let Some(branch) = &self.config.worktree_branch {
+                    let branch_focused = self.focus == FocusElement::BranchCheckbox;
+                    self.render_checkbox(
+                        frame,
+                        chunks[chunk_idx],
+                        theme,
+                        "Delete branch",
+                        Some(branch),
+                        self.options.delete_branch,
+                        branch_focused,
+                    );
+                    chunk_idx += 1;
+                }
             }
 
             if has_sandbox {
@@ -448,6 +492,7 @@ mod tests {
             "Test Session".to_string(),
             DeleteDialogConfig {
                 worktree_branch: Some("feature-branch".to_string()),
+                has_jj_workspace: false,
                 has_sandbox: true,
                 project_path: None,
             },
@@ -591,6 +636,36 @@ mod tests {
         dialog.focus = FocusElement::YesButton;
         dialog.handle_key(key(KeyCode::Right));
         assert_eq!(dialog.focus, FocusElement::NoButton);
+    }
+
+    #[test]
+    fn test_jj_only_dialog_defaults_delete_worktree_true() {
+        // jj-only session (no git worktree) should still surface the cleanup
+        // checkbox and default delete_worktree to true so the workspace is
+        // removed when the session is deleted.
+        use crate::session::{Instance, JjWorkspaceInfo};
+
+        let mut inst = Instance::new("Test", "/tmp/jj-ws");
+        inst.jj_workspace_info = Some(JjWorkspaceInfo {
+            workspace_path: "/tmp/jj-ws".to_string(),
+            main_repo_path: "/tmp/main".to_string(),
+            managed_by_aoe: true,
+            revision: None,
+            created_at: chrono::Utc::now(),
+        });
+
+        let config = DeleteDialogConfig::from_instance(&inst);
+        let dialog = UnifiedDeleteDialog::new("Test".to_string(), config, "default");
+
+        assert!(
+            dialog.options.delete_worktree,
+            "jj-only session should default delete_worktree=true with auto_cleanup",
+        );
+        assert_eq!(
+            dialog.focus,
+            FocusElement::WorktreeCheckbox,
+            "jj-only session should focus the worktree (workspace) checkbox",
+        );
     }
 
     #[test]

@@ -924,16 +924,7 @@ impl HomeView {
                             return None;
                         }
 
-                        let config = DeleteDialogConfig {
-                            worktree_branch: inst
-                                .worktree_info
-                                .as_ref()
-                                .filter(|wt| wt.managed_by_aoe)
-                                .map(|wt| wt.branch.clone())
-                                .or_else(|| inst.workspace_info.as_ref().map(|w| w.branch.clone())),
-                            has_sandbox: inst.sandbox_info.as_ref().is_some_and(|s| s.enabled),
-                            project_path: Some(inst.project_path.clone()),
-                        };
+                        let config = DeleteDialogConfig::from_instance(inst);
 
                         let profile = self.active_profile.as_deref().unwrap_or("default");
                         self.unified_delete_dialog = Some(UnifiedDeleteDialog::new(
