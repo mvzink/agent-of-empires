@@ -413,7 +413,14 @@ pub fn build_instance(
         bail!("Project path is not a directory: {}", final_path);
     }
 
-    let final_title = resolve_title(&params.title, &params.worktree_branch, existing_titles);
+    // For jj sessions the "Worktree" field is a revset (e.g. `@-`,
+    // `main@origin`), not a name, so don't let it become the session title.
+    let title_fallback = if JjWorkspace::is_jj_repo(&PathBuf::from(&params.path)) {
+        None
+    } else {
+        params.worktree_branch.clone()
+    };
+    let final_title = resolve_title(&params.title, &title_fallback, existing_titles);
 
     let mut instance = Instance::new(&final_title, &final_path);
     instance.group_path = params.group;
@@ -683,5 +690,35 @@ mod tests {
         let ws =
             crate::jj::JjWorkspace::new(std::path::PathBuf::from(&info.main_repo_path)).unwrap();
         let _ = ws.remove_workspace(&ws_path);
+    }
+
+    #[test]
+    fn build_instance_with_jj_repo_uses_civilization_title_when_blank() {
+        let Some(dir) = setup_jj_repo() else {
+            return;
+        };
+        let repo_path = dir.path().to_string_lossy().to_string();
+        // Empty title + a revset that would be useless as a session title.
+        let params = minimal_params(repo_path.clone(), Some("@".to_string()));
+
+        let result = build_instance(params, &[], "default").unwrap();
+
+        assert_ne!(
+            result.instance.title, "@",
+            "jj revset should not leak into session title; expected civilization fallback"
+        );
+        assert!(
+            civilizations::CIVILIZATIONS.contains(&result.instance.title.as_str()),
+            "expected civilization name, got: {}",
+            result.instance.title
+        );
+
+        // Cleanup.
+        if let Some(info) = result.instance.jj_workspace_info.as_ref() {
+            let ws_path = std::path::PathBuf::from(&info.workspace_path);
+            let ws = crate::jj::JjWorkspace::new(std::path::PathBuf::from(&info.main_repo_path))
+                .unwrap();
+            let _ = ws.remove_workspace(&ws_path);
+        }
     }
 }
