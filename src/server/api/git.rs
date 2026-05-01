@@ -180,10 +180,51 @@ pub struct BranchesQuery {
     pub path: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct BranchInfo {
     pub name: String,
     pub is_current: bool,
+}
+
+/// Synchronous core of the branches endpoint, factored out so it can be unit
+/// tested. Accepts plain git repos and jj workspaces (only `.jj/`).
+fn list_branches_for_path(path: &std::path::Path) -> Result<Vec<BranchInfo>, String> {
+    let is_git = crate::git::GitWorktree::is_git_repo(path);
+    let is_jj = crate::jj::JjWorkspace::is_jj_repo(path);
+    if !is_git && !is_jj {
+        return Err("Path is not a git or jj repository".to_string());
+    }
+
+    let branches = crate::git::diff::list_branches(path).map_err(|e| e.to_string())?;
+
+    // For jj-only workspaces there's no `git branch --show-current`-equivalent
+    // (jj's working copy is a fresh change, not "on a branch"); leave `current`
+    // empty so the picker sorts alphabetically without a misleading marker.
+    let current = if is_git {
+        std::process::Command::new("git")
+            .args(["branch", "--show-current"])
+            .current_dir(path)
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let mut result: Vec<BranchInfo> = branches
+        .into_iter()
+        .take(200)
+        .map(|name| {
+            let is_current = !current.is_empty() && name == current;
+            BranchInfo { name, is_current }
+        })
+        .collect();
+
+    result.sort_by_key(|b| std::cmp::Reverse(b.is_current));
+
+    Ok(result)
 }
 
 pub async fn list_branches(
@@ -191,33 +232,7 @@ pub async fn list_branches(
 ) -> impl IntoResponse {
     let result = tokio::task::spawn_blocking(move || {
         let path = std::path::Path::new(&query.path);
-        if !crate::git::GitWorktree::is_git_repo(path) {
-            return Err("Path is not a git repository".to_string());
-        }
-
-        let branches = crate::git::diff::list_branches(path).map_err(|e| e.to_string())?;
-
-        let current = std::process::Command::new("git")
-            .args(["branch", "--show-current"])
-            .current_dir(path)
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
-
-        let mut result: Vec<BranchInfo> = branches
-            .into_iter()
-            .take(200)
-            .map(|name| {
-                let is_current = name == current;
-                BranchInfo { name, is_current }
-            })
-            .collect();
-
-        result.sort_by_key(|b| std::cmp::Reverse(b.is_current));
-
-        Ok(result)
+        list_branches_for_path(path)
     })
     .await;
 
@@ -282,6 +297,80 @@ mod tests {
         assert_eq!(
             repo_name_from_url("ssh://git@host:2222/user/my-repo.git"),
             Some("my-repo".to_string())
+        );
+    }
+
+    // ── list_branches_for_path tests ─────────────────────────────────────────
+
+    fn setup_jj_workspace() -> Option<(std::path::PathBuf, tempfile::TempDir, tempfile::TempDir)> {
+        let home = tempfile::TempDir::new().ok()?;
+        let main = tempfile::TempDir::new().ok()?;
+        let init = std::process::Command::new("jj")
+            .args(["git", "init", main.path().to_str()?])
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .output()
+            .ok()?;
+        if !init.status.success() {
+            return None;
+        }
+        let run = |args: &[&str], cwd: &std::path::Path| -> bool {
+            std::process::Command::new("jj")
+                .args(args)
+                .current_dir(cwd)
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", home.path())
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        std::fs::write(main.path().join("seed.txt"), "seed\n").ok()?;
+        if !run(&["describe", "-m", "base"], main.path()) {
+            return None;
+        }
+        if !run(&["bookmark", "create", "main", "-r", "@"], main.path()) {
+            return None;
+        }
+        if !run(&["bookmark", "create", "feature", "-r", "@"], main.path()) {
+            return None;
+        }
+        let ws_path = main.path().parent().unwrap().join(format!(
+            "ws-{}",
+            main.path().file_name().unwrap().to_string_lossy()
+        ));
+        if !run(&["workspace", "add", ws_path.to_str()?], main.path()) {
+            return None;
+        }
+        assert!(!ws_path.join(".git").exists());
+        Some((ws_path, main, home))
+    }
+
+    #[test]
+    fn list_branches_for_path_returns_jj_bookmarks() {
+        let Some((ws, _main, home)) = setup_jj_workspace() else {
+            return;
+        };
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("XDG_CONFIG_HOME", home.path());
+
+        let branches =
+            list_branches_for_path(&ws).expect("jj-only workspace should not be rejected");
+        let names: Vec<&str> = branches.iter().map(|b| b.name.as_str()).collect();
+        assert!(names.contains(&"main"), "got {names:?}");
+        assert!(names.contains(&"feature"), "got {names:?}");
+
+        std::env::remove_var("HOME");
+        std::env::remove_var("XDG_CONFIG_HOME");
+        std::fs::remove_dir_all(&ws).ok();
+    }
+
+    #[test]
+    fn list_branches_for_path_rejects_unrelated_directory() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let err = list_branches_for_path(dir.path()).unwrap_err();
+        assert!(
+            err.contains("not a git or jj repository"),
+            "expected reject message, got {err:?}"
         );
     }
 }
